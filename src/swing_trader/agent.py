@@ -599,6 +599,126 @@ def load_held_symbols(
     return held
 
 
+def _held_stock_advice(c: StockCandidate) -> tuple[str, str]:
+    """Return (action_label, concrete_suggestion) for one held portfolio stock."""
+    earn_warn = (
+        f" [EARNINGS IN {c.days_to_earnings}d - AVOID ADDING]"
+        if c.days_to_earnings is not None and 0 <= c.days_to_earnings <= 7
+        else ""
+    )
+
+    if c.category == "Downtrend":
+        action = "TRIM / EXIT ON BOUNCE"
+        note = (
+            f"Bearish ({c.weekly_trend}, RS {c.rs_vs_spy_pct:+.1f}%); avoid averaging down — "
+            f"trim on bounces unless it reclaims >${c.stop_or_invalidation:.2f}.{earn_warn}"
+        )
+        return action, note
+
+    if c.category == "Uptrend":
+        if c.rsi_14 >= 68.0 or c.vs_ema20_pct >= 10.0:
+            action = "TAKE PARTIAL / TIGHTEN STOP"
+            note = (
+                f"Extended (RSI {c.rsi_14:.0f}, {c.vs_ema20_pct:+.1f}% vs EMA20); "
+                f"consider booking 25-30% gain & raising stop to ${c.stop_or_invalidation:.2f}.{earn_warn}"
+            )
+            return action, note
+        if (
+            any(k in c.signal_status for k in ("LIVE", "Recent"))
+            and "EARNINGS" not in c.signal_status
+            and not earn_warn
+        ):
+            action = "ADD / BUY TRIGGER"
+            note = (
+                f"Active {c.best_strategy}; add only >${c.trigger_level:.2f}, "
+                f"stop ${c.stop_or_invalidation:.2f}, T1 ${c.target_2r:.2f}."
+            )
+            return action, note
+        action = "HOLD / TRAIL STOP"
+        note = (
+            f"Healthy uptrend (RS {c.rs_vs_spy_pct:+.1f}%, Wk:{c.weekly_trend}); "
+            f"hold & trail stop at ${c.stop_or_invalidation:.2f}.{earn_warn}"
+        )
+        return action, note
+
+    # Mixed / Consolidation
+    if c.weekly_trend == "BULL" and c.rsi_2 <= 20.0 and not earn_warn:
+        action = "DIP WATCH (MEAN REV)"
+        note = (
+            f"Weekly BULL short-term dip (RSI2 {c.rsi_2:.0f}); watch bounce near "
+            f"${c.trigger_level:.2f} (stop ${c.stop_or_invalidation:.2f})."
+        )
+        return action, note
+
+    action = "HOLD / DO NOT ADD"
+    note = (
+        f"Choppy/Mixed (Wk:{c.weekly_trend}, RS {c.rs_vs_spy_pct:+.1f}%); wait for breakout "
+        f">${c.trigger_level:.2f} or protect below ${c.stop_or_invalidation:.2f}.{earn_warn}"
+    )
+    return action, note
+
+
+def format_held_advisory_markdown(
+    held_candidates: List[StockCandidate],
+    history: Optional[Dict[str, pd.DataFrame]] = None,
+) -> str:
+    """Build actionable daily suggestions for every stock in the user's INDmoney portfolio."""
+    priority = {
+        "TRIM / EXIT ON BOUNCE": 0,
+        "TAKE PARTIAL / TIGHTEN STOP": 1,
+        "ADD / BUY TRIGGER": 2,
+        "DIP WATCH (MEAN REV)": 3,
+        "HOLD / DO NOT ADD": 4,
+        "HOLD / TRAIL STOP": 5,
+    }
+    enriched = [(c, *_held_stock_advice(c)) for c in held_candidates]
+    enriched.sort(key=lambda item: (priority.get(item[1], 9), -item[0].score))
+
+    trim_syms = [c.symbol for c, act, _ in enriched if act == "TRIM / EXIT ON BOUNCE"]
+    partial_syms = [c.symbol for c, act, _ in enriched if act == "TAKE PARTIAL / TIGHTEN STOP"]
+    add_syms = [c.symbol for c, act, _ in enriched if act in ("ADD / BUY TRIGGER", "DIP WATCH (MEAN REV)")]
+    hold_syms = [c.symbol for c, act, _ in enriched if act == "HOLD / TRAIL STOP"]
+
+    lines = [
+        f"## Your Current Portfolio — Daily Action Suggestions ({len(enriched)} Held Stocks)",
+        f"- **Trim / Risk Alerts ({len(trim_syms)}):** {', '.join(f'`{s}`' for s in trim_syms) or 'None'}",
+        f"- **Tighten Stop / Partial Profit ({len(partial_syms)}):** {', '.join(f'`{s}`' for s in partial_syms) or 'None'}",
+        f"- **Add / Dip-Watch Setups ({len(add_syms)}):** {', '.join(f'`{s}`' for s in add_syms) or 'None'}",
+        f"- **Healthy Holds ({len(hold_syms)}):** {', '.join(f'`{s}`' for s in hold_syms) or 'None'}",
+    ]
+
+    # Flag high-correlation duplicate pairs (>= 0.80) so user can consolidate overlapping risk
+    if history:
+        corr = _build_return_corr(history, [c.symbol for c in held_candidates], lookback_bars=120)
+        if not corr.empty:
+            rs_map = {c.symbol: c.rs_vs_spy_pct for c in held_candidates}
+            overlap_notes: List[str] = []
+            syms = list(corr.columns)
+            for i in range(len(syms)):
+                for j in range(i + 1, len(syms)):
+                    val = corr.iloc[i, j]
+                    if pd.notna(val) and float(val) >= 0.80:
+                        a, b = syms[i], syms[j]
+                        better = a if rs_map.get(a, -999) >= rs_map.get(b, -999) else b
+                        overlap_notes.append(f"`{a}`↔`{b}` ({val:.2f} corr — stronger RS: **{better}**)")
+            if overlap_notes:
+                lines.append(
+                    "- **Duplicate Risk Overlap (Consolidate Candidates):** "
+                    + " | ".join(overlap_notes[:5])
+                )
+
+    lines.append("")
+    lines.append("| Symbol | Action | Regime (Wk) | Close | RS vs SPY | Stop / Reclaim | Suggestion |")
+    lines.append("| :--- | :--- | :--- | ---: | ---: | ---: | :--- |")
+    for c, act, note in enriched:
+        lines.append(
+            f"| **{c.symbol}** | **{act}** | {c.category} ({c.weekly_trend}) | ${c.close:.2f} | "
+            f"{c.rs_vs_spy_pct:+.1f}% | ${c.stop_or_invalidation:.2f} | {note} |"
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
 def write_markdown_brief(
     picks: Dict[str, List[StockCandidate]],
     total_scanned: int,
@@ -607,6 +727,7 @@ def write_markdown_brief(
     macro_brief: Optional[MacroBrief] = None,
     held_candidates: Optional[List[StockCandidate]] = None,
     breadth: Optional[MarketBreadth] = None,
+    history: Optional[Dict[str, pd.DataFrame]] = None,
 ) -> Path:
     """Write a structured Markdown daily briefing report."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -670,27 +791,7 @@ def write_markdown_brief(
             )
 
     if held_candidates:
-        order = {"Downtrend": 0, "Mixed": 1, "Uptrend": 2}
-        sorted_held = sorted(
-            held_candidates,
-            key=lambda c: (order.get(c.category, 9), -c.score),
-        )
-        lines.append(f"## Your Held Portfolio — Daily Action & Trailing Stops ({len(sorted_held)} Tickers)")
-        lines.append("| Symbol | Regime | Wk | Close | RS vs SPY | RSI(14) | Stop / Reclaim | Status |")
-        lines.append("| :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- |")
-        for c in sorted_held:
-            status_tag = (
-                "TRIM / PROTECT RISK"
-                if c.category == "Downtrend"
-                else ("WATCH / COIL" if c.category == "Mixed" else "HOLD / TRAIL STOP")
-            )
-            if c.days_to_earnings is not None and 0 <= c.days_to_earnings <= 7:
-                status_tag += f" (EARNINGS {c.days_to_earnings}d!)"
-            lines.append(
-                f"| **{c.symbol}** | {c.category} | {c.weekly_trend} | ${c.close:.2f} | "
-                f"{c.rs_vs_spy_pct:+.1f}% | {c.rsi_14:.1f} | ${c.stop_or_invalidation:.2f} | {status_tag} |"
-            )
-        lines.append("")
+        lines.append(format_held_advisory_markdown(held_candidates, history=history))
 
     if weights is not None:
         lines.append(format_learning_markdown(weights))
@@ -928,6 +1029,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         macro_brief=macro_brief,
         held_candidates=held_candidates,
         breadth=breadth,
+        history=history,
     )
     chart_path = plot_top_picks_chart(picks, args.output_dir / "agent_top_picks.png")
 

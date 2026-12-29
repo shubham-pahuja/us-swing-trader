@@ -138,4 +138,43 @@ def test_breadth_and_premarket_gap_guard():
     assert "NO CHASE" in cand.signal_status
 
 
+def test_held_advisory_suggestions_and_overlap():
+    from swing_trader.agent import StockCandidate, format_held_advisory_markdown
+
+    base = generate_synthetic_ohlcv("MU", start="2025-01-01", end="2026-12-28", seed=7)
+    history = {"MU": base, "DRAM": base.copy(), "ANET": generate_synthetic_ohlcv("ANET", start="2025-01-01", end="2026-12-28", seed=8)}
+    cands = [
+        StockCandidate(
+            symbol="ANET", category="Uptrend", held=True, last_date="2026-12-28",
+            close=235.0, score=75.0, best_strategy="Breakout Momentum",
+            signal_status="Strong Trend", rsi_14=70.0, rsi_2=85.0, adx_14=26.0,
+            vs_ema20_pct=11.5, vs_52w_high_pct=-2.0, rel_vol=1.1, atr_14=6.0,
+            trigger_level=240.0, stop_or_invalidation=214.0, risk_pct=8.9,
+            suggested_shares=10, rationale="test", rs_vs_spy_pct=26.0, weekly_trend="BULL",
+        ),
+        StockCandidate(
+            symbol="MU", category="Mixed", held=True, last_date="2026-12-28",
+            close=746.0, score=66.0, best_strategy="Trend Pullback",
+            signal_status="Recent Pullback", rsi_14=48.0, rsi_2=5.0, adx_14=16.0,
+            vs_ema20_pct=-1.5, vs_52w_high_pct=-40.0, rel_vol=1.0, atr_14=20.0,
+            trigger_level=876.0, stop_or_invalidation=608.0, risk_pct=18.0,
+            suggested_shares=1, rationale="test", rs_vs_spy_pct=-30.0, weekly_trend="BEAR",
+        ),
+        StockCandidate(
+            symbol="DRAM", category="Downtrend", held=True, last_date="2026-12-28",
+            close=40.0, score=70.0, best_strategy="Avoid / Short Breakdown",
+            signal_status="BEARISH TREND", rsi_14=47.0, rsi_2=30.0, adx_14=12.0,
+            vs_ema20_pct=-2.4, vs_52w_high_pct=-35.0, rel_vol=1.0, atr_14=1.5,
+            trigger_level=38.0, stop_or_invalidation=43.5, risk_pct=8.8,
+            suggested_shares=0, rationale="test", rs_vs_spy_pct=-37.0, weekly_trend="BEAR",
+        ),
+    ]
+    md = format_held_advisory_markdown(cands, history=history)
+    assert "TAKE PARTIAL / TIGHTEN STOP" in md
+    assert "TRIM / EXIT ON BOUNCE" in md
+    assert "Duplicate Risk Overlap" in md
+    assert "`MU`↔`DRAM`" in md or "`DRAM`↔`MU`" in md
+
+
+
 
