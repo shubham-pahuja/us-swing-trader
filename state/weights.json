@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "updated_at": "2026-12-29 12:30 UTC",
+  "total_evaluated": 0,
+  "total_wins": 0,
+  "total_mistakes": 0,
+  "rolling_hit_rate_pct": 0.0,
+  "rolling_avg_r": 0.0,
+  "strategy_multipliers": {
+    "Breakout Momentum": 1.0,
+    "Trend Pullback": 1.0,
+    "Mean Reversion": 1.0,
+    "Breakout Watch": 1.0,
+    "Avoid / Short Breakdown": 1.0,
+    "Deep Oversold Bounce Watch": 1.0
+  },
+  "feature_weights": {
+    "adx_scale": 0.45,
+    "proximity_52w_scale": 0.6,
+    "rel_vol_scale": 6.0,
+    "overbought_penalty": 10.0,
+    "above_200_bonus": 12.0
+  },
+  "ticker_adjustments": {},
+  "recent_lessons": []
+}
