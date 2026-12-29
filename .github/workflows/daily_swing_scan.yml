@@ -20,7 +20,7 @@ on:
         default: "1.5"
 
 permissions:
-  contents: read
+  contents: write
   issues: write
 
 jobs:
@@ -42,6 +42,10 @@ jobs:
           pip install setuptools -r requirements.txt
           pip install -e . --no-build-isolation --no-deps
 
+      - name: Grade matured picks & update adaptive weights
+        run: |
+          swing-learn --state-dir state --horizon-bars 5
+
       - name: Run US Equities Swing Screening Agent
         env:
           TOP_N: ${{ github.event.inputs.top_n || '8' }}
@@ -52,7 +56,18 @@ jobs:
             --top-n "$TOP_N" \
             --capital "$CAPITAL" \
             --risk-pct "$RISK_PCT" \
+            --state-dir state \
             --output-dir reports
+
+      - name: Persist daily learning state to repository
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add state/
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(learning): update daily predictions log & learned weights [skip ci]"
+            git push
+          fi
 
       - name: Publish Markdown brief to Job Summary
         run: |
@@ -81,5 +96,5 @@ jobs:
               --body-file reports/agent_daily_brief.md
           else
             gh issue edit "$ISSUE_NUM" --body-file reports/agent_daily_brief.md
-            gh issue comment "$ISSUE_NUM" --body "Updated daily swing scan from workflow run #${{ github.run_number }} (${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})."
+            gh issue comment "$ISSUE_NUM" --body "Updated daily swing scan & self-learning audit from workflow run #${{ github.run_number }} (${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})."
           fi

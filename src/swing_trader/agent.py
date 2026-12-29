@@ -22,6 +22,13 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+from swing_trader.learner import (
+    DEFAULT_STATE_DIR,
+    LearnedWeights,
+    format_learning_markdown,
+    load_weights,
+    log_daily_picks,
+)
 from swing_trader.scanner import fetch_live_history
 from swing_trader.strategies import (
     BreakoutMomentumStrategy,
@@ -86,9 +93,15 @@ def evaluate_universe(
     held_symbols: Optional[Set[str]] = None,
     account_capital: float = 20_000.0,
     risk_per_trade_pct: float = 0.015,
+    weights: Optional[LearnedWeights] = None,
 ) -> Dict[str, List[StockCandidate]]:
     """Score and classify all stocks into Uptrend, Mixed, and Downtrend."""
     held_set = {s.upper() for s in (held_symbols or set())}
+    learned = weights or LearnedWeights()
+    fw = learned.feature_weights
+    sm = learned.strategy_multipliers
+    ta = learned.ticker_adjustments
+
     tp_strat = TrendPullbackStrategy()
     bo_strat = BreakoutMomentumStrategy()
     mr_strat = MeanReversionStrategy()
@@ -173,16 +186,16 @@ def evaluate_universe(
                 )
                 sig_status = "Strong Trend / Ready"
 
-            # Reward strong directional trend, proximity to 52W high, volume, non-overheated RSI
-            score += min(adx_val, 35.0) * 0.45
+            # Apply learned feature weights
+            score += min(adx_val, 35.0) * float(fw.get("adx_scale", 0.45))
             if plus_di > minus_di:
                 score += 6.0
-            score += max(0.0, 15.0 + pct_52w) * 0.6  # up to +9 pts near 52W high
-            score += min(max(rel_vol - 1.0, 0.0), 1.5) * 6.0
+            score += max(0.0, 15.0 + pct_52w) * float(fw.get("proximity_52w_scale", 0.60))
+            score += min(max(rel_vol - 1.0, 0.0), 1.5) * float(fw.get("rel_vol_scale", 6.0))
             if 48.0 <= rsi14 <= 68.0:
                 score += 8.0
             elif rsi14 > 76.0:
-                score -= 10.0  # penalize overextended chases
+                score -= float(fw.get("overbought_penalty", 10.0))
 
             stop_px = max(close - 2.0 * atr_val, min(st_line, close * 0.97))
             if stop_px >= close:
@@ -219,12 +232,11 @@ def evaluate_universe(
                 sig_status = "Oversold Dip Watch" if best_strat == "Mean Reversion" else "Coiling Near Trigger"
 
             if above_200:
-                score += 12.0  # Long-term uptrend intact -> best mean-reversion candidates
+                score += float(fw.get("above_200_bonus", 12.0))
             if rsi2 <= 25.0:
                 score += (25.0 - rsi2) * 0.6
             if close <= bb_low * 1.02:
                 score += 10.0
-            # Reward tight coiling near EMA20 / Donchian breakout
             if abs(vs_ema20) <= 3.5:
                 score += 6.0
 
@@ -256,19 +268,23 @@ def evaluate_universe(
             if minus_di > plus_di:
                 score += 8.0
             score += min(abs(min(pct_52w, 0.0)), 45.0) * 0.35
-            score += min(max(rel_vol - 1.0, 0.0), 1.5) * 6.0
+            score += min(max(rel_vol - 1.0, 0.0), 1.5) * float(fw.get("rel_vol_scale", 6.0))
             if sym in held_set:
-                score += 8.0  # Prioritize flagging held stocks in downtrend
+                score += 8.0
 
-            # Invalidation / resistance level above current price
             invalidation = min(st_line, ema50) if min(st_line, ema50) > close else close + 2.0 * atr_val
             trigger_px = dc10_lo
             risk_pct = max((invalidation - close) / close * 100.0, 0.5)
-            shares = 0  # Do not size long entries in confirmed downtrends
+            shares = 0
             rationale = (
                 f"Below 50 EMA & bearish Supertrend; ADX {adx_val:.0f}, "
                 f"RSI {rsi14:.0f}, {pct_52w:.1f}% off 52W hi; reclaim >${invalidation:.2f}."
             )
+
+        # Apply learned strategy multiplier and per-ticker cooldown adjustment
+        strat_mult = float(sm.get(best_strat, 1.0))
+        ticker_adj = float(ta.get(sym, 0.0)) if category != "Downtrend" else 0.0
+        final_score = _clamp(score * strat_mult + ticker_adj)
 
         buckets[category].append(
             StockCandidate(
@@ -277,7 +293,7 @@ def evaluate_universe(
                 held=sym in held_set,
                 last_date=last_dt,
                 close=round(close, 2),
-                score=round(_clamp(score), 1),
+                score=round(final_score, 1),
                 best_strategy=best_strat,
                 signal_status=sig_status,
                 rsi_14=round(rsi14, 1),
@@ -312,6 +328,7 @@ def write_markdown_brief(
     picks: Dict[str, List[StockCandidate]],
     total_scanned: int,
     output_path: Path,
+    weights: Optional[LearnedWeights] = None,
 ) -> Path:
     """Write a structured Markdown daily briefing report."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -348,6 +365,9 @@ def write_markdown_brief(
                 f"${c.trigger_level:.2f} | ${c.stop_or_invalidation:.2f} | {c.risk_pct:.1f}% | {c.rationale} |"
             )
         lines.append("")
+
+    if weights is not None:
+        lines.append(format_learning_markdown(weights))
 
     output_path.write_text("\n".join(lines), encoding="utf-8")
     return output_path
@@ -444,6 +464,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=Path("reports"),
         help="Directory to write agent_daily_brief.md, JSON/CSV, and chart",
     )
+    parser.add_argument(
+        "--state-dir",
+        type=Path,
+        default=DEFAULT_STATE_DIR,
+        help="Directory holding adaptive learning state (weights.json, predictions_log.jsonl)",
+    )
+    parser.add_argument(
+        "--no-log-picks",
+        action="store_true",
+        help="Skip appending today's picks to predictions_log.jsonl",
+    )
     args = parser.parse_args(argv)
 
     held_symbols: Set[str] = set()
@@ -455,7 +486,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     universe = list(args.tickers) if args.tickers else list(DEFAULT_AGENT_UNIVERSE)
     universe = sorted(set([t.upper().strip() for t in universe] + list(held_symbols)))
 
-    print(f"Swing Agent scanning {len(universe)} US equities ({len(held_symbols)} held in INDmoney)...")
+    weights = load_weights(args.state_dir)
+    print(
+        f"Swing Agent scanning {len(universe)} US equities ({len(held_symbols)} held in INDmoney) "
+        f"[learned picks evaluated: {weights.total_evaluated}]..."
+    )
     history = fetch_live_history(universe, lookback_days=420)
     print(f"Loaded live OHLCV for {len(history)}/{len(universe)} stocks.\n")
 
@@ -464,6 +499,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         held_symbols=held_symbols,
         account_capital=args.capital,
         risk_per_trade_pct=args.risk_pct / 100.0,
+        weights=weights,
     )
     picks = select_top_picks(buckets, top_n=args.top_n)
 
@@ -493,8 +529,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(df_cat[cols].to_string(index=False))
         print()
 
+    if not args.no_log_picks:
+        logged = log_daily_picks(picks, state_dir=args.state_dir)
+        print(f"Logged {logged} new pick(s) to {args.state_dir / 'predictions_log.jsonl'}")
+
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    brief_path = write_markdown_brief(picks, len(history), args.output_dir / "agent_daily_brief.md")
+    brief_path = write_markdown_brief(
+        picks,
+        len(history),
+        args.output_dir / "agent_daily_brief.md",
+        weights=weights,
+    )
     chart_path = plot_top_picks_chart(picks, args.output_dir / "agent_top_picks.png")
 
     all_rows = [asdict(c) for cat in ("Uptrend", "Mixed", "Downtrend") for c in picks[cat]]

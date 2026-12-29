@@ -17,6 +17,7 @@ dependencies = [
 [project.scripts]
 swing-backtest = "swing_trader.cli:main"
 swing-agent = "swing_trader.agent:main"
+swing-learn = "swing_trader.learner:main"
 swing-scan = "swing_trader.scanner:main"
 swing-risk = "swing_trader.risk_analysis:main"
 
