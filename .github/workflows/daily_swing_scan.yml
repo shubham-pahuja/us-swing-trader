@@ -2,8 +2,8 @@ name: Daily US Swing Scan
 
 on:
   schedule:
-    # 13:00 UTC Mon-Fri = 06:30 PM IST (30-90 min before US market open)
-    - cron: "0 13 * * 1-5"
+    # 14:00 UTC Mon-Fri = 07:30 PM IST (30 min before 8:00 PM IST EST US open)
+    - cron: "0 14 * * 1-5"
   workflow_dispatch:
     inputs:
       top_n:
