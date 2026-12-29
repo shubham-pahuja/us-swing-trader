@@ -100,3 +100,19 @@ def test_learning_loop_grades_wins_and_diagnoses_mistakes(tmp_path):
     assert after.ticker_adjustments["FAIL"] < 0
     assert len(after.recent_lessons) == 1
     assert "chased_overbought_rsi" in after.recent_lessons[0]
+
+
+def test_walkforward_calibration_seeds_weights(tmp_path):
+    from swing_trader.data import generate_synthetic_ohlcv
+    from swing_trader.learner import calibrate_weights_walkforward
+
+    history = {
+        t: generate_synthetic_ohlcv(t, start="2023-01-01", end="2026-12-28")
+        for t in ["AAPL", "MSFT", "NVDA", "META", "AMZN"]
+    }
+    res = calibrate_weights_walkforward(history, state_dir=tmp_path / "state")
+    assert res["total_samples"] > 0
+    w = load_weights(tmp_path / "state")
+    assert (tmp_path / "state" / "weights.json").exists()
+    assert any("Walk-forward 2Y calibration" in l for l in w.recent_lessons)
+

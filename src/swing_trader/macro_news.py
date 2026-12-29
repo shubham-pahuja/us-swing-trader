@@ -8,6 +8,7 @@ environment into RISK-ON, CAUTIOUS, or RISK-OFF and adjust position sizing.
 
 from __future__ import annotations
 
+import re
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -46,7 +47,10 @@ RISK_OFF_KEYWORDS: Dict[str, Tuple[float, str]] = {
     "trade war": (2.5, "Trade / Tariffs"),
     "export ban": (2.2, "Chip / Export Curbs"),
     "export control": (2.0, "Chip / Export Curbs"),
+    "export controls": (2.0, "Chip / Export Curbs"),
     "chip curb": (2.0, "Chip / Export Curbs"),
+    "chip curbs": (2.0, "Chip / Export Curbs"),
+    "chip controls": (2.0, "Chip / Export Curbs"),
     "recession": (2.0, "Macro Growth"),
     "stagflation": (2.2, "Macro Inflation"),
     "rate hike": (2.0, "Central Bank / Fed"),
@@ -76,6 +80,8 @@ RISK_ON_KEYWORDS: Dict[str, float] = {
 }
 
 MACRO_TICKERS: Dict[str, str] = {
+    "ES=F": "S&P 500 Futures",
+    "NQ=F": "Nasdaq 100 Futures",
     "SPY": "S&P 500 (SPY)",
     "QQQ": "Nasdaq 100 (QQQ)",
     "^VIX": "Volatility (VIX)",
@@ -99,7 +105,7 @@ class NewsHeadline:
 class MacroBrief:
     generated_at: str
     regime: str  # "RISK-ON", "CAUTIOUS", "RISK-OFF"
-    sizing_multiplier: float  # 1.0, 0.60, or 0.40
+    sizing_multiplier: float  # 1.0, 0.65, or 0.40
     risk_index: float  # 0 (calm) to 100 (severe shock)
     spy_above_200sma: Optional[bool]
     vix_level: Optional[float]
@@ -113,6 +119,11 @@ class MacroBrief:
         return asdict(self)
 
 
+def _matches_phrase(text: str, phrase: str) -> bool:
+    """Whole-word/phrase boundary match so 'warns' never matches 'war'."""
+    return re.search(r"\b" + re.escape(phrase) + r"\b", text) is not None
+
+
 def score_headline(title: str) -> Tuple[str, float, List[str]]:
     """Score a single news headline for geopolitical/macro risk impact."""
     low = title.lower()
@@ -121,13 +132,13 @@ def score_headline(title: str) -> Tuple[str, float, List[str]]:
     tags: List[str] = []
 
     for kw, (weight, tag) in RISK_OFF_KEYWORDS.items():
-        if kw in low:
+        if _matches_phrase(low, kw):
             off_score += weight
             if tag not in tags:
                 tags.append(tag)
 
     for kw, weight in RISK_ON_KEYWORDS.items():
-        if kw in low:
+        if _matches_phrase(low, kw):
             on_score += weight
 
     net = off_score - on_score
@@ -240,9 +251,21 @@ def build_macro_brief(
 
     vix_level = snapshot.get("^VIX", {}).get("last")
     vix_chg = snapshot.get("^VIX", {}).get("change_pct")
+    es_chg = snapshot.get("ES=F", {}).get("change_pct", 0.0)
+    nq_chg = snapshot.get("NQ=F", {}).get("change_pct", 0.0)
     oil_chg = snapshot.get("CL=F", {}).get("change_pct", 0.0)
     gold_chg = snapshot.get("GC=F", {}).get("change_pct", 0.0)
     tnx_chg = snapshot.get("^TNX", {}).get("change_pct", 0.0)
+
+    if es_chg <= -1.2 or nq_chg <= -1.5:
+        risk_index += 18.0
+        tilts.append(f"US Pre-Market Futures weak (ES {es_chg:+.1f}%, NQ {nq_chg:+.1f}%) -> wait 15-30m after open before buying breakouts")
+    elif es_chg <= -0.6 or nq_chg <= -0.8:
+        risk_index += 8.0
+        tilts.append(f"US Futures soft (ES {es_chg:+.1f}%, NQ {nq_chg:+.1f}%) -> avoid chasing gap-downs")
+    elif es_chg >= 0.8 and nq_chg >= 1.0:
+        risk_index -= 5.0
+        tilts.append(f"US Futures bid (ES {es_chg:+.1f}%, NQ {nq_chg:+.1f}%) -> watch for opening-range breakout follow-through")
 
     if vix_level is not None:
         if vix_level >= 28.0:

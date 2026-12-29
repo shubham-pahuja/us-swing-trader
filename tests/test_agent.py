@@ -74,3 +74,37 @@ def test_book_indicators_vcp_weekly_rs():
     rs = relative_strength_vs_benchmark(nvda["Close"], spy["Close"])
     assert isinstance(rs, float)
 
+
+def test_correlation_cluster_cap_and_holdings_json(tmp_path):
+    import json
+    from swing_trader.agent import StockCandidate, load_held_symbols
+
+    # 3 identical (corr=1.0) stocks + 1 independent stock
+    base = generate_synthetic_ohlcv("CVX", start="2025-01-01", end="2026-12-28", seed=10)
+    other = generate_synthetic_ohlcv("MSFT", start="2025-01-01", end="2026-12-28", seed=99)
+    history = {"CLONE1": base, "CLONE2": base.copy(), "CLONE3": base.copy(), "INDEP": other}
+
+    def _cand(sym: str, score: float) -> StockCandidate:
+        return StockCandidate(
+            symbol=sym, category="Uptrend", held=False, last_date="2026-12-28",
+            close=100.0, score=score, best_strategy="Breakout Momentum",
+            signal_status="LIVE", rsi_14=60.0, rsi_2=50.0, adx_14=25.0,
+            vs_ema20_pct=2.0, vs_52w_high_pct=-1.0, rel_vol=1.5, atr_14=2.0,
+            trigger_level=101.0, stop_or_invalidation=96.0, risk_pct=4.0,
+            suggested_shares=50, rationale="test",
+        )
+
+    buckets = {
+        "Uptrend": [_cand("CLONE1", 90), _cand("CLONE2", 89), _cand("CLONE3", 88), _cand("INDEP", 75)],
+        "Mixed": [],
+        "Downtrend": [],
+    }
+    picks = select_top_picks(buckets, top_n=3, history=history, corr_threshold=0.80, max_per_cluster=2)
+    syms = [c.symbol for c in picks["Uptrend"]]
+    assert syms == ["CLONE1", "CLONE2", "INDEP"]
+
+    jpath = tmp_path / "holdings.json"
+    jpath.write_text(json.dumps({"tickers": ["nvda", "meta"]}), encoding="utf-8")
+    assert load_held_symbols(holdings_json=jpath) == {"NVDA", "META"}
+
+

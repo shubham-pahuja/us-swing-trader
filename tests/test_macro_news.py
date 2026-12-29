@@ -46,3 +46,20 @@ def test_macro_brief_shifts_regime_and_sizing():
     md = format_macro_markdown(shock)
     assert "RISK-OFF" in md
     assert "40%" in md
+
+
+def test_word_boundary_no_false_war_match_and_futures_impact():
+    # 'warns' must NOT trigger the 'war' geopolitical conflict keyword
+    sent, score, tags = score_headline("Wall Street sees 2027 stock gains but warns of AI, rate risks")
+    assert "Geopolitical Conflict" not in tags
+    assert sent == "NEUTRAL"
+
+    # Weak pre-market US futures (ES=F / NQ=F) should raise risk index & add tilt
+    weak_fut = build_macro_brief(
+        snapshot={"ES=F": {"last": 5800.0, "change_pct": -1.6}, "NQ=F": {"last": 20100.0, "change_pct": -2.1}},
+        spy_above_200=True,
+        headlines=[],
+    )
+    assert weak_fut.risk_index >= 38.0
+    assert any("Futures" in t for t in weak_fut.sector_tilts)
+

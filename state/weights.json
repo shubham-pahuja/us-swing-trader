@@ -1,15 +1,15 @@
 {
   "version": 1,
-  "updated_at": "2026-12-29 12:42 UTC",
+  "updated_at": "2026-12-29 12:58 UTC",
   "total_evaluated": 0,
   "total_wins": 0,
   "total_mistakes": 0,
   "rolling_hit_rate_pct": 0.0,
   "rolling_avg_r": 0.0,
   "strategy_multipliers": {
-    "Breakout Momentum": 1.0,
-    "Trend Pullback": 1.0,
-    "Mean Reversion": 1.0,
+    "Breakout Momentum": 1.017,
+    "Trend Pullback": 1.028,
+    "Mean Reversion": 1.102,
     "Breakout Watch": 1.0,
     "Avoid / Short Breakdown": 1.0,
     "Deep Oversold Bounce Watch": 1.0
@@ -22,5 +22,7 @@
     "above_200_bonus": 12.0
   },
   "ticker_adjustments": {},
-  "recent_lessons": []
+  "recent_lessons": [
+    "Walk-forward 2Y calibration (1128 out-of-sample setups): Trend Pullback: 1.03x (54% hit, +0.03R, n=440); Breakout Momentum: 1.02x (50% hit, +0.04R, n=314); Mean Reversion: 1.10x (63% hit, +0.11R, n=374)"
+  ]
 }

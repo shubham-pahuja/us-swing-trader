@@ -428,12 +428,93 @@ def evaluate_universe(
     return buckets
 
 
+def _build_return_corr(
+    history: Dict[str, pd.DataFrame],
+    symbols: List[str],
+    lookback_bars: int = 120,
+) -> pd.DataFrame:
+    """Compute trailing daily return correlation matrix for a candidate list."""
+    cols: Dict[str, pd.Series] = {}
+    for sym in symbols:
+        df = history.get(sym)
+        if df is not None and len(df) >= 30:
+            cols[sym] = df["Close"].tail(lookback_bars).pct_change()
+    if len(cols) < 2:
+        return pd.DataFrame()
+    return pd.DataFrame(cols).corr()
+
+
 def select_top_picks(
     buckets: Dict[str, List[StockCandidate]],
     top_n: int = 8,
+    history: Optional[Dict[str, pd.DataFrame]] = None,
+    corr_threshold: float = 0.80,
+    max_per_cluster: int = 2,
 ) -> Dict[str, List[StockCandidate]]:
-    """Slice top N stocks (clamped to 5-10 when requested) for each category."""
-    return {cat: items[:top_n] for cat, items in buckets.items()}
+    """Select top N stocks per category with correlation-cluster capping on long buckets.
+
+    For Uptrend and Mixed, caps highly correlated clusters (pairwise 120d corr >= 0.80)
+    at `max_per_cluster` picks so duplicate trades (e.g., XLE/CVX/XOM or MU/DRAM/SNDK)
+    don't crowd out independent setups.
+    """
+    result: Dict[str, List[StockCandidate]] = {}
+    for cat, items in buckets.items():
+        if history is None or cat == "Downtrend" or len(items) <= max_per_cluster:
+            result[cat] = items[:top_n]
+            continue
+
+        pool = items[: max(top_n * 3, 24)]
+        corr = _build_return_corr(history, [c.symbol for c in pool])
+        if corr.empty:
+            result[cat] = items[:top_n]
+            continue
+
+        selected: List[StockCandidate] = []
+        skipped: List[StockCandidate] = []
+        for cand in pool:
+            if len(selected) >= top_n:
+                break
+            high_corr_peers = 0
+            if cand.symbol in corr.columns:
+                for chosen in selected:
+                    if chosen.symbol in corr.columns:
+                        val = corr.loc[cand.symbol, chosen.symbol]
+                        if pd.notna(val) and float(val) >= corr_threshold:
+                            high_corr_peers += 1
+            if high_corr_peers >= max_per_cluster:
+                skipped.append(cand)
+                continue
+            selected.append(cand)
+
+        # Backfill only if universe is very small and couldn't reach top_n
+        if len(selected) < top_n:
+            selected.extend(skipped[: top_n - len(selected)])
+        result[cat] = selected
+
+    return result
+
+
+def load_held_symbols(
+    holdings_csv: Optional[Path] = None,
+    holdings_json: Optional[Path] = None,
+) -> Set[str]:
+    """Load held ticker symbols from local CSV and/or privacy-safe ticker JSON."""
+    held: Set[str] = set()
+    if holdings_csv and holdings_csv.exists():
+        try:
+            h_df = pd.read_csv(holdings_csv)
+            if "symbol" in h_df.columns:
+                held.update(str(s).upper().strip() for s in h_df["symbol"].dropna())
+        except Exception:
+            pass
+    if holdings_json and holdings_json.exists():
+        try:
+            raw = json.loads(holdings_json.read_text(encoding="utf-8"))
+            tickers = raw.get("tickers", []) if isinstance(raw, dict) else raw
+            held.update(str(s).upper().strip() for s in tickers if s)
+        except Exception:
+            pass
+    return held
 
 
 def write_markdown_brief(
@@ -442,6 +523,7 @@ def write_markdown_brief(
     output_path: Path,
     weights: Optional[LearnedWeights] = None,
     macro_brief: Optional[MacroBrief] = None,
+    held_candidates: Optional[List[StockCandidate]] = None,
 ) -> Path:
     """Write a structured Markdown daily briefing report."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -479,6 +561,29 @@ def write_markdown_brief(
                 f"| {idx} | {sym_lbl} | {c.score:.1f} | ${c.close:.2f} | {c.best_strategy} | "
                 f"{c.signal_status} | {c.rsi_14:.1f} | {c.adx_14:.1f} | {c.vs_52w_high_pct:+.1f}% | "
                 f"${c.trigger_level:.2f} | ${c.stop_or_invalidation:.2f} | {c.risk_pct:.1f}% | {c.rationale} |"
+            )
+        lines.append("")
+
+    if held_candidates:
+        order = {"Downtrend": 0, "Mixed": 1, "Uptrend": 2}
+        sorted_held = sorted(
+            held_candidates,
+            key=lambda c: (order.get(c.category, 9), -c.score),
+        )
+        lines.append(f"## Your Held Portfolio — Daily Action & Trailing Stops ({len(sorted_held)} Tickers)")
+        lines.append("| Symbol | Regime | Wk | Close | RS vs SPY | RSI(14) | Stop / Reclaim | Status |")
+        lines.append("| :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- |")
+        for c in sorted_held:
+            status_tag = (
+                "TRIM / PROTECT RISK"
+                if c.category == "Downtrend"
+                else ("WATCH / COIL" if c.category == "Mixed" else "HOLD / TRAIL STOP")
+            )
+            if c.days_to_earnings is not None and 0 <= c.days_to_earnings <= 7:
+                status_tag += f" (EARNINGS {c.days_to_earnings}d!)"
+            lines.append(
+                f"| **{c.symbol}** | {c.category} | {c.weekly_trend} | ${c.close:.2f} | "
+                f"{c.rs_vs_spy_pct:+.1f}% | {c.rsi_14:.1f} | ${c.stop_or_invalidation:.2f} | {status_tag} |"
             )
         lines.append("")
 
@@ -563,6 +668,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="INDmoney holdings CSV to merge into universe and tag with [HELD]",
     )
     parser.add_argument(
+        "--holdings-json",
+        type=Path,
+        default=Path("config/holdings_tickers.json"),
+        help="Privacy-safe ticker-only holdings JSON (default: config/holdings_tickers.json)",
+    )
+    parser.add_argument(
         "--capital",
         type=float,
         default=18_500.0,
@@ -603,11 +714,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    held_symbols: Set[str] = set()
-    if args.holdings_csv and args.holdings_csv.exists():
-        h_df = pd.read_csv(args.holdings_csv)
-        if "symbol" in h_df.columns:
-            held_symbols = {str(s).upper().strip() for s in h_df["symbol"].dropna()}
+    held_symbols = load_held_symbols(args.holdings_csv, args.holdings_json)
 
     universe = list(args.tickers) if args.tickers else list(DEFAULT_AGENT_UNIVERSE)
     universe = sorted(set([t.upper().strip() for t in universe] + list(held_symbols) + ["SPY"]))
@@ -644,14 +751,23 @@ def main(argv: Optional[List[str]] = None) -> int:
         shortlist = [
             c.symbol
             for cat in ("Uptrend", "Mixed")
-            for c in buckets[cat][: max(args.top_n + 6, 14)]
-        ]
+            for c in buckets[cat][: max(args.top_n + 8, 16)]
+        ] + list(held_symbols)
         if shortlist:
-            print(f"Checking upcoming earnings dates for {len(set(shortlist))} shortlisted picks...")
+            print(f"Checking upcoming earnings dates for {len(set(shortlist))} shortlisted/held tickers...")
             earnings_map = fetch_upcoming_earnings_days(shortlist)
             buckets = apply_earnings_guard(buckets, earnings_map, blackout_days=7)
 
-    picks = select_top_picks(buckets, top_n=args.top_n)
+    picks = select_top_picks(
+        buckets,
+        top_n=args.top_n,
+        history=history,
+        corr_threshold=0.80,
+        max_per_cluster=2,
+    )
+    held_candidates = [
+        c for items in buckets.values() for c in items if c.held
+    ]
 
     for cat in ("Uptrend", "Mixed", "Downtrend"):
         items = picks[cat]
@@ -690,6 +806,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         args.output_dir / "agent_daily_brief.md",
         weights=weights,
         macro_brief=macro_brief,
+        held_candidates=held_candidates,
     )
     chart_path = plot_top_picks_chart(picks, args.output_dir / "agent_top_picks.png")
 

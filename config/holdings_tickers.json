@@ -1,0 +1,28 @@
+{
+  "description": "Ticker-only INDmoney US holdings watchlist (zero quantities, cost basis, or dollar amounts stored).",
+  "tickers": [
+    "AIPO",
+    "AMD",
+    "AMZN",
+    "ANET",
+    "ASTS",
+    "AVGO",
+    "CIBR",
+    "COHR",
+    "DRAM",
+    "IYW",
+    "LITE",
+    "META",
+    "MU",
+    "NBIS",
+    "NVDA",
+    "QCOM",
+    "RDDT",
+    "SNDK",
+    "SPCX",
+    "STRL",
+    "TSLA",
+    "TSM",
+    "VRT"
+  ]
+}

@@ -411,6 +411,153 @@ def format_learning_markdown(weights: LearnedWeights) -> str:
     return "\n".join(lines)
 
 
+def calibrate_weights_walkforward(
+    history: Dict[str, pd.DataFrame],
+    state_dir: Path = DEFAULT_STATE_DIR,
+    horizon_bars: int = EVAL_HORIZON_BARS,
+) -> Dict[str, Any]:
+    """Seed state/weights.json via 2-year walk-forward out-of-sample signal grading.
+
+    Evaluates non-overlapping historical triggers across Trend Pullback,
+    Breakout Momentum, and Mean Reversion using strict next-bar open execution
+    and 5-bar forward outcomes (no lookahead bias).
+    """
+    from swing_trader.strategies import (
+        BreakoutMomentumStrategy,
+        MeanReversionStrategy,
+        TrendPullbackStrategy,
+    )
+
+    strat_objs = [
+        ("Trend Pullback", TrendPullbackStrategy()),
+        ("Breakout Momentum", BreakoutMomentumStrategy()),
+        ("Mean Reversion", MeanReversionStrategy()),
+    ]
+
+    strat_r: Dict[str, List[float]] = {name: [] for name, _ in strat_objs}
+    strat_wins: Dict[str, int] = {name: 0 for name, _ in strat_objs}
+    strat_decisive: Dict[str, int] = {name: 0 for name, _ in strat_objs}
+    overbought_mistakes = 0
+    low_adx_mistakes = 0
+    low_vol_bo_mistakes = 0
+    total_mistakes = 0
+
+    for sym, df in history.items():
+        if df is None or len(df) < 230:
+            continue
+
+        for strat_name, strat in strat_objs:
+            sig_df = strat.generate_signals(df)
+            entry_mask = sig_df["entry_signal"].fillna(False).to_numpy()
+            opens = df["Open"].to_numpy()
+            lows = df["Low"].to_numpy()
+            closes = df["Close"].to_numpy()
+            stops = sig_df["stop_price"].to_numpy()
+            rsi14s = sig_df["rsi_14"].to_numpy() if "rsi_14" in sig_df.columns else np.full(len(df), 50.0)
+            adxs = sig_df["adx"].to_numpy() if "adx" in sig_df.columns else np.full(len(df), 22.0)
+            rvols = sig_df["rel_vol"].to_numpy() if "rel_vol" in sig_df.columns else np.full(len(df), 1.3)
+
+            i = 200
+            limit = len(df) - horizon_bars - 1
+            while i < limit:
+                if not entry_mask[i]:
+                    i += 1
+                    continue
+
+                entry_px = float(opens[i + 1])
+                stop_px = float(stops[i]) if np.isfinite(stops[i]) else entry_px * 0.94
+                if entry_px <= 0 or stop_px >= entry_px:
+                    i += 1
+                    continue
+
+                win_lows = lows[i + 1 : i + 1 + horizon_bars]
+                exit_px = float(closes[i + horizon_bars])
+                risk = max(entry_px - stop_px, entry_px * 0.02)
+
+                if bool(np.any(win_lows <= stop_px)):
+                    r_mult = -1.0
+                    fwd_ret = ((stop_px / entry_px) - 1.0) * 100.0
+                else:
+                    r_mult = (exit_px - entry_px) / risk
+                    fwd_ret = ((exit_px / entry_px) - 1.0) * 100.0
+
+                strat_r[strat_name].append(float(r_mult))
+                if r_mult >= 0.30 or fwd_ret >= 1.5:
+                    strat_wins[strat_name] += 1
+                    strat_decisive[strat_name] += 1
+                elif r_mult <= -0.35 or fwd_ret <= -2.0:
+                    strat_decisive[strat_name] += 1
+                    total_mistakes += 1
+                    if np.isfinite(rsi14s[i]) and rsi14s[i] >= 68.0:
+                        overbought_mistakes += 1
+                    if np.isfinite(adxs[i]) and adxs[i] < 18.0:
+                        low_adx_mistakes += 1
+                    if strat_name == "Breakout Momentum" and np.isfinite(rvols[i]) and rvols[i] < 1.35:
+                        low_vol_bo_mistakes += 1
+
+                # Non-overlapping step forward
+                i += horizon_bars
+
+    weights = load_weights(state_dir)
+    cal_stats: Dict[str, Dict[str, float]] = {}
+    total_samples = 0
+
+    for strat_name, r_list in strat_r.items():
+        n = len(r_list)
+        total_samples += n
+        if n < 5:
+            continue
+        avg_r = float(np.mean(r_list))
+        dec = strat_decisive[strat_name]
+        hit = (strat_wins[strat_name] / dec * 100.0) if dec > 0 else 50.0
+        # Map empirical avg_r & hit rate to bounded multiplier [0.75, 1.30]
+        mult = _clamp(1.0 + avg_r * 0.45 + (hit - 50.0) * 0.004, 0.75, 1.30)
+        weights.strategy_multipliers[strat_name] = round(mult, 3)
+        cal_stats[strat_name] = {
+            "samples": n,
+            "hit_rate_pct": round(hit, 1),
+            "avg_r": round(avg_r, 3),
+            "multiplier": round(mult, 3),
+        }
+
+    # Tune feature weights from historical mistake ratios
+    if total_mistakes > 0:
+        ob_rate = overbought_mistakes / total_mistakes
+        adx_rate = low_adx_mistakes / total_mistakes
+        vol_rate = low_vol_bo_mistakes / total_mistakes
+        weights.feature_weights["overbought_penalty"] = round(
+            _clamp(10.0 + ob_rate * 8.0, 8.0, 18.0), 2
+        )
+        weights.feature_weights["adx_scale"] = round(
+            _clamp(0.45 + adx_rate * 0.25, 0.35, 0.75), 3
+        )
+        weights.feature_weights["rel_vol_scale"] = round(
+            _clamp(6.0 + vol_rate * 4.0, 4.5, 10.5), 2
+        )
+
+    # Record calibration baseline summary without polluting live daily prediction count
+    stat_parts = [
+        f"{k}: {v['multiplier']:.2f}x ({v['hit_rate_pct']:.0f}% hit, {v['avg_r']:+.2f}R, n={v['samples']})"
+        for k, v in cal_stats.items()
+    ]
+    lesson = (
+        f"Walk-forward 2Y calibration ({total_samples} out-of-sample setups): "
+        + "; ".join(stat_parts)
+    )
+    weights.recent_lessons = [
+        l for l in weights.recent_lessons if not l.startswith("Walk-forward 2Y calibration")
+    ]
+    weights.recent_lessons.append(lesson)
+    weights.recent_lessons = weights.recent_lessons[-8:]
+
+    save_weights(weights, state_dir)
+    return {
+        "total_samples": total_samples,
+        "cal_stats": cal_stats,
+        "weights": weights,
+    }
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Grade matured swing agent picks and update adaptive learning weights."
@@ -427,7 +574,34 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=EVAL_HORIZON_BARS,
         help="Trading days before grading a logged pick (default: 5)",
     )
+    parser.add_argument(
+        "--calibrate",
+        action="store_true",
+        help="Seed weights.json with a 2-year walk-forward historical calibration over the US universe",
+    )
     args = parser.parse_args(argv)
+
+    if args.calibrate:
+        from swing_trader.agent import DEFAULT_AGENT_UNIVERSE, load_held_symbols
+
+        held = load_held_symbols(
+            Path("reports/indmoney_us_holdings.csv"),
+            Path("config/holdings_tickers.json"),
+        )
+        universe = sorted(set(DEFAULT_AGENT_UNIVERSE) | held)
+        print(f"Fetching 2-year history for {len(universe)} stocks for walk-forward calibration...")
+        history = fetch_live_history(universe, lookback_days=780)
+        res = calibrate_weights_walkforward(
+            history, state_dir=args.state_dir, horizon_bars=args.horizon_bars
+        )
+        print(f"Walk-forward calibration complete across {res['total_samples']} out-of-sample setups:")
+        for k, v in res["cal_stats"].items():
+            print(
+                f"  - {k:<20} mult={v['multiplier']:.3f}x | "
+                f"hit={v['hit_rate_pct']:.1f}% | avg_R={v['avg_r']:+.3f}R (n={v['samples']})"
+            )
+        print(f"Saved calibrated weights to {args.state_dir / 'weights.json'}")
+        return 0
 
     records = load_predictions_log(args.state_dir)
     pending_syms = sorted(
