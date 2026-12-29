@@ -29,6 +29,11 @@ from swing_trader.learner import (
     load_weights,
     log_daily_picks,
 )
+from swing_trader.macro_news import (
+    MacroBrief,
+    build_macro_brief,
+    format_macro_markdown,
+)
 from swing_trader.scanner import fetch_live_history
 from swing_trader.strategies import (
     BreakoutMomentumStrategy,
@@ -329,15 +334,19 @@ def write_markdown_brief(
     total_scanned: int,
     output_path: Path,
     weights: Optional[LearnedWeights] = None,
+    macro_brief: Optional[MacroBrief] = None,
 ) -> Path:
     """Write a structured Markdown daily briefing report."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     lines = [
-        "# US Equities Swing Trading Agent — Daily Top Picks Brief",
+        "# US Equities Swing Trading Agent — Pre-Market Top Picks Brief",
         f"*Generated: {ts} | Universe Scanned: {total_scanned} US Equities*",
         "",
     ]
+
+    if macro_brief is not None:
+        lines.append(format_macro_markdown(macro_brief))
 
     meta = {
         "Uptrend": ("1. Uptrend — Top Breakout & Pullback Leaders", "Stop-Loss"),
@@ -475,6 +484,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         action="store_true",
         help="Skip appending today's picks to predictions_log.jsonl",
     )
+    parser.add_argument(
+        "--no-macro",
+        action="store_true",
+        help="Skip pre-market geopolitical news and cross-asset macro check",
+    )
     args = parser.parse_args(argv)
 
     held_symbols: Set[str] = set()
@@ -485,6 +499,18 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     universe = list(args.tickers) if args.tickers else list(DEFAULT_AGENT_UNIVERSE)
     universe = sorted(set([t.upper().strip() for t in universe] + list(held_symbols)))
+
+    macro_brief: Optional[MacroBrief] = None
+    effective_risk_pct = args.risk_pct / 100.0
+    if not args.no_macro:
+        print("Analyzing pre-market geopolitical news & cross-asset macro regime...")
+        macro_brief = build_macro_brief()
+        effective_risk_pct *= macro_brief.sizing_multiplier
+        print(
+            f"Macro Regime: {macro_brief.regime} (Risk Index {macro_brief.risk_index:.0f}/100 | "
+            f"Sizing Multiplier: {macro_brief.sizing_multiplier:.0%} -> "
+            f"Effective Risk/Trade: {effective_risk_pct * 100:.2f}%)"
+        )
 
     weights = load_weights(args.state_dir)
     print(
@@ -498,7 +524,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         history,
         held_symbols=held_symbols,
         account_capital=args.capital,
-        risk_per_trade_pct=args.risk_pct / 100.0,
+        risk_per_trade_pct=effective_risk_pct,
         weights=weights,
     )
     picks = select_top_picks(buckets, top_n=args.top_n)
@@ -539,16 +565,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         len(history),
         args.output_dir / "agent_daily_brief.md",
         weights=weights,
+        macro_brief=macro_brief,
     )
     chart_path = plot_top_picks_chart(picks, args.output_dir / "agent_top_picks.png")
 
     all_rows = [asdict(c) for cat in ("Uptrend", "Mixed", "Downtrend") for c in picks[cat]]
     pd.DataFrame(all_rows).to_csv(args.output_dir / "agent_picks.csv", index=False)
+    payload: dict = {cat: [asdict(c) for c in items] for cat, items in picks.items()}
+    if macro_brief is not None:
+        payload["macro_brief"] = macro_brief.to_dict()
     (args.output_dir / "agent_picks.json").write_text(
-        json.dumps(
-            {cat: [asdict(c) for c in items] for cat, items in picks.items()},
-            indent=2,
-        ),
+        json.dumps(payload, indent=2),
         encoding="utf-8",
     )
 
