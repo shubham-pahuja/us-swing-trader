@@ -180,20 +180,21 @@ def apply_earnings_guard(
 
 
 def _single_premarket_gap(symbol: str) -> Optional[float]:
-    """Return live pre-market percentage gap vs prior close, or None if unavailable."""
+    """Return live pre-market percentage gap computed strictly from price vs prior close."""
     try:
         import yfinance as yf
 
         info = yf.Ticker(symbol).info or {}
-        pm_chg = info.get("preMarketChangePercent")
-        if pm_chg is not None and np.isfinite(float(pm_chg)):
-            val = float(pm_chg)
-            # yfinance sometimes returns fraction (0.042) or percent (4.2)
-            return round(val * 100.0 if abs(val) < 0.5 else val, 2)
         pm_px = info.get("preMarketPrice")
-        prev_c = info.get("regularMarketPreviousClose") or info.get("previousClose")
-        if pm_px and prev_c and float(prev_c) > 0:
-            return round(((float(pm_px) / float(prev_c)) - 1.0) * 100.0, 2)
+        ref_px = (
+            info.get("regularMarketPrice")
+            or info.get("regularMarketPreviousClose")
+            or info.get("previousClose")
+        )
+        if pm_px and ref_px and float(ref_px) > 0:
+            gap = ((float(pm_px) / float(ref_px)) - 1.0) * 100.0
+            if np.isfinite(gap) and abs(gap) <= 60.0:
+                return round(gap, 2)
         return None
     except Exception:
         return None
@@ -415,10 +416,11 @@ def evaluate_universe(
             if wk_trend == "BULL":
                 score += 4.0
 
-            stop_px = close - 2.5 * atr_val
             trigger_px = bb_low if best_strat == "Mean Reversion" and close > bb_low else dc20_hi
-            risk_pct = max((close - stop_px) / close * 100.0, 0.5)
-            shares = int((account_capital * risk_per_trade_pct) // max(close - stop_px, 0.01))
+            anchor_px = min(close, trigger_px) if best_strat == "Mean Reversion" else close
+            stop_px = anchor_px - 2.5 * atr_val
+            risk_pct = max((anchor_px - stop_px) / anchor_px * 100.0, 0.5)
+            shares = int((account_capital * risk_per_trade_pct) // max(anchor_px - stop_px, 0.01))
             rationale = (
                 f"Wk:{wk_trend}, VCP {vcp_val:.2f}, RS {rs_vs_spy:+.1f}%; "
                 f"RSI(2) {rsi2:.0f}, target 20 SMA (${bb_mid:.2f}) / DC20 (${dc20_hi:.2f})."
