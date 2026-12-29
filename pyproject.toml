@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "swing-trader"
+version = "0.1.0"
+description = "US Equities Swing Trading Backtesting & Multi-Strategy Engine"
+requires-python = ">=3.10"
+dependencies = [
+    "pandas>=2.1",
+    "numpy>=1.26",
+    "matplotlib>=3.8",
+    "yfinance>=0.2.40",
+]
+
+[project.scripts]
+swing-backtest = "swing_trader.cli:main"
+swing-agent = "swing_trader.agent:main"
+swing-scan = "swing_trader.scanner:main"
+swing-risk = "swing_trader.risk_analysis:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

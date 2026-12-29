@@ -1,0 +1,8 @@
+{
+  "name": "us-swing-trader",
+  "version": "0.1.0",
+  "description": "US Equities Swing Trading Plugin: multi-strategy backtesting (Trend Pullback, Breakout Momentum, Mean Reversion), INDmoney US portfolio sync & correlation risk analysis, and daily Top 5-10 Uptrend/Mixed/Downtrend screening agent.",
+  "author": {
+    "name": "Swing Trader Suite"
+  }
+}

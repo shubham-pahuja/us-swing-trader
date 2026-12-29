@@ -1,0 +1,518 @@
+"""Autonomous US Equities Swing Trading Screening & Recommendation Agent.
+
+Scans a diversified US equity universe (plus any INDmoney portfolio holdings),
+evaluates all three strategies (Trend Pullback, Breakout Momentum, Mean Reversion),
+classifies every stock into Uptrend, Mixed, or Downtrend, scores setups, and
+outputs the Top 5-10 actionable picks per category with entry/trigger levels,
+ATR/Supertrend stops, position sizing, Markdown brief, JSON/CSV, and charts.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, List, Optional, Set
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+from swing_trader.scanner import fetch_live_history
+from swing_trader.strategies import (
+    BreakoutMomentumStrategy,
+    MeanReversionStrategy,
+    TrendPullbackStrategy,
+)
+
+# Diversified, liquid US equities universe across Tech, Semis, Financials,
+# Healthcare, Industrials, Energy, Consumer, and Sector ETFs.
+DEFAULT_AGENT_UNIVERSE: List[str] = [
+    # Mega-Cap Tech & Internet
+    "AAPL", "MSFT", "GOOGL", "AMZN", "META", "NFLX", "TSLA", "RDDT", "UBER",
+    # Semiconductors & AI Hardware
+    "NVDA", "AVGO", "AMD", "TSM", "MU", "QCOM", "ASML", "KLAC", "LRCX", "MRVL", "ARM",
+    # AI Infra, Networking, Optics & Power
+    "ANET", "VRT", "COHR", "LITE", "STRL", "NBIS", "SMCI", "ETN", "GEV", "CEG", "VST",
+    # Software & Cybersecurity
+    "PLTR", "CRWD", "PANW", "NOW", "CRM", "SNOW", "DDOG", "NET", "APP",
+    # Financials
+    "JPM", "GS", "MS", "V", "MA", "BLK", "COIN", "HOOD",
+    # Healthcare & Biotech
+    "LLY", "UNH", "ISRG", "NVO", "ABBV", "TMO",
+    # Industrials, Defense, Space & Energy
+    "GE", "RTX", "LMT", "CAT", "DE", "ASTS", "RKLB", "XOM", "CVX",
+    # Consumer & Retail
+    "COST", "WMT", "HD", "NKE", "MCD",
+    # Key ETFs
+    "SPY", "QQQ", "SMH", "IYW", "CIBR", "XLF", "XLE", "XLI",
+]
+
+
+@dataclass
+class StockCandidate:
+    symbol: str
+    category: str  # "Uptrend", "Mixed", "Downtrend"
+    held: bool
+    last_date: str
+    close: float
+    score: float
+    best_strategy: str
+    signal_status: str
+    rsi_14: float
+    rsi_2: float
+    adx_14: float
+    vs_ema20_pct: float
+    vs_52w_high_pct: float
+    rel_vol: float
+    atr_14: float
+    trigger_level: float
+    stop_or_invalidation: float
+    risk_pct: float
+    suggested_shares: int
+    rationale: str
+
+
+def _clamp(val: float, lo: float = 0.0, hi: float = 100.0) -> float:
+    return float(max(lo, min(hi, val)))
+
+
+def evaluate_universe(
+    history: Dict[str, pd.DataFrame],
+    held_symbols: Optional[Set[str]] = None,
+    account_capital: float = 20_000.0,
+    risk_per_trade_pct: float = 0.015,
+) -> Dict[str, List[StockCandidate]]:
+    """Score and classify all stocks into Uptrend, Mixed, and Downtrend."""
+    held_set = {s.upper() for s in (held_symbols or set())}
+    tp_strat = TrendPullbackStrategy()
+    bo_strat = BreakoutMomentumStrategy()
+    mr_strat = MeanReversionStrategy()
+
+    buckets: Dict[str, List[StockCandidate]] = {
+        "Uptrend": [],
+        "Mixed": [],
+        "Downtrend": [],
+    }
+
+    for sym, df in sorted(history.items()):
+        if df is None or len(df) < 60:
+            continue
+
+        tp = tp_strat.generate_signals(df)
+        bo = bo_strat.generate_signals(df)
+        mr = mr_strat.generate_signals(df)
+
+        last_dt = df.index[-1].strftime("%Y-%m-%d")
+        close = float(df["Close"].iloc[-1])
+        atr_val = float(tp["atr"].iloc[-1]) if pd.notna(tp["atr"].iloc[-1]) else close * 0.03
+        ema20 = float(tp["ema_fast"].iloc[-1]) if pd.notna(tp["ema_fast"].iloc[-1]) else close
+        ema50 = float(tp["ema_med"].iloc[-1]) if pd.notna(tp["ema_med"].iloc[-1]) else close
+        ema200 = float(tp["ema_slow"].iloc[-1]) if pd.notna(tp["ema_slow"].iloc[-1]) else np.nan
+        st_dir = int(tp["st_direction"].iloc[-1])
+        st_line = float(tp["supertrend"].iloc[-1]) if pd.notna(tp["supertrend"].iloc[-1]) else close * 0.92
+        adx_val = float(tp["adx"].iloc[-1]) if pd.notna(tp["adx"].iloc[-1]) else 15.0
+        plus_di = float(tp["plus_di"].iloc[-1]) if pd.notna(tp["plus_di"].iloc[-1]) else 20.0
+        minus_di = float(tp["minus_di"].iloc[-1]) if pd.notna(tp["minus_di"].iloc[-1]) else 20.0
+        rsi14 = float(tp["rsi_14"].iloc[-1]) if pd.notna(tp["rsi_14"].iloc[-1]) else 50.0
+        rsi2 = float(mr["rsi_2"].iloc[-1]) if pd.notna(mr["rsi_2"].iloc[-1]) else 50.0
+        bb_mid = float(mr["bb_mid"].iloc[-1]) if pd.notna(mr["bb_mid"].iloc[-1]) else ema20
+        bb_low = float(mr["bb_lower"].iloc[-1]) if pd.notna(mr["bb_lower"].iloc[-1]) else close * 0.95
+        dc20_hi = float(bo["dc_upper"].iloc[-1]) if pd.notna(bo["dc_upper"].iloc[-1]) else close * 1.03
+        dc10_lo = float(bo["dc_exit_lower"].iloc[-1]) if pd.notna(bo["dc_exit_lower"].iloc[-1]) else close * 0.94
+        pct_52w = (
+            float(bo["pct_from_52w_high"].iloc[-1]) * 100.0
+            if pd.notna(bo["pct_from_52w_high"].iloc[-1])
+            else -15.0
+        )
+        rel_vol = float(bo["rel_vol"].iloc[-1]) if pd.notna(bo["rel_vol"].iloc[-1]) else 1.0
+        vs_ema20 = ((close / ema20) - 1.0) * 100.0 if ema20 > 0 else 0.0
+
+        # Active & recent (3-bar) strategy triggers
+        tp_now = bool(tp["entry_signal"].iloc[-1])
+        tp_rec = bool(tp["entry_signal"].tail(3).any())
+        bo_now = bool(bo["entry_signal"].iloc[-1])
+        bo_rec = bool(bo["entry_signal"].tail(3).any())
+        mr_now = bool(mr["entry_signal"].iloc[-1])
+        mr_rec = bool(mr["entry_signal"].tail(3).any())
+
+        # Classify into the 3 categories
+        if st_dir == 1 and close >= ema50 and (pd.isna(ema200) or close > ema200):
+            category = "Uptrend"
+        elif st_dir == -1 and close < ema50:
+            category = "Downtrend"
+        else:
+            category = "Mixed"
+
+        # Category-specific scoring & trade blueprint
+        if category == "Uptrend":
+            score = 40.0
+            if bo_now:
+                score += 26.0
+                best_strat = "Breakout Momentum"
+                sig_status = "LIVE BREAKOUT"
+            elif tp_now:
+                score += 25.0
+                best_strat = "Trend Pullback"
+                sig_status = "LIVE PULLBACK"
+            elif bo_rec:
+                score += 18.0
+                best_strat = "Breakout Momentum"
+                sig_status = "Recent Breakout (3d)"
+            elif tp_rec:
+                score += 17.0
+                best_strat = "Trend Pullback"
+                sig_status = "Recent Pullback (3d)"
+            else:
+                best_strat = (
+                    "Breakout Momentum" if pct_52w >= -8.0 else "Trend Pullback"
+                )
+                sig_status = "Strong Trend / Ready"
+
+            # Reward strong directional trend, proximity to 52W high, volume, non-overheated RSI
+            score += min(adx_val, 35.0) * 0.45
+            if plus_di > minus_di:
+                score += 6.0
+            score += max(0.0, 15.0 + pct_52w) * 0.6  # up to +9 pts near 52W high
+            score += min(max(rel_vol - 1.0, 0.0), 1.5) * 6.0
+            if 48.0 <= rsi14 <= 68.0:
+                score += 8.0
+            elif rsi14 > 76.0:
+                score -= 10.0  # penalize overextended chases
+
+            stop_px = max(close - 2.0 * atr_val, min(st_line, close * 0.97))
+            if stop_px >= close:
+                stop_px = close - 2.0 * atr_val
+            trigger_px = dc20_hi if best_strat == "Breakout Momentum" and close < dc20_hi else close
+            risk_pct = max((close - stop_px) / close * 100.0, 0.5)
+            shares = int((account_capital * risk_per_trade_pct) // max(close - stop_px, 0.01))
+            rationale = (
+                f"Above 50/200 EMA & Supertrend; ADX {adx_val:.0f}, "
+                f"{pct_52w:+.1f}% vs 52W hi, RSI {rsi14:.0f}."
+            )
+
+        elif category == "Mixed":
+            score = 35.0
+            above_200 = pd.notna(ema200) and close > ema200
+            if mr_now:
+                score += 30.0
+                best_strat = "Mean Reversion"
+                sig_status = "LIVE MEAN REV"
+            elif tp_now:
+                score += 24.0
+                best_strat = "Trend Pullback"
+                sig_status = "LIVE PULLBACK"
+            elif mr_rec:
+                score += 20.0
+                best_strat = "Mean Reversion"
+                sig_status = "Recent MeanRev (3d)"
+            elif tp_rec:
+                score += 16.0
+                best_strat = "Trend Pullback"
+                sig_status = "Recent Pullback (3d)"
+            else:
+                best_strat = "Mean Reversion" if rsi2 < 35.0 or rsi14 < 45.0 else "Breakout Watch"
+                sig_status = "Oversold Dip Watch" if best_strat == "Mean Reversion" else "Coiling Near Trigger"
+
+            if above_200:
+                score += 12.0  # Long-term uptrend intact -> best mean-reversion candidates
+            if rsi2 <= 25.0:
+                score += (25.0 - rsi2) * 0.6
+            if close <= bb_low * 1.02:
+                score += 10.0
+            # Reward tight coiling near EMA20 / Donchian breakout
+            if abs(vs_ema20) <= 3.5:
+                score += 6.0
+
+            stop_px = close - 2.5 * atr_val
+            trigger_px = bb_low if best_strat == "Mean Reversion" and close > bb_low else dc20_hi
+            risk_pct = max((close - stop_px) / close * 100.0, 0.5)
+            shares = int((account_capital * risk_per_trade_pct) // max(close - stop_px, 0.01))
+            rationale = (
+                f"{'Above' if above_200 else 'Below'} 200 EMA; RSI(2) {rsi2:.0f}, "
+                f"RSI(14) {rsi14:.0f}; target 20 SMA (${bb_mid:.2f}) / DC20 (${dc20_hi:.2f})."
+            )
+
+        else:  # Downtrend
+            score = 35.0
+            below_dc10 = close < dc10_lo
+            if below_dc10:
+                score += 18.0
+                sig_status = "BREAKDOWN (<DC10)"
+            elif rsi14 <= 32.0:
+                score += 16.0
+                sig_status = "DEEP OVERSOLD"
+            else:
+                sig_status = "BEARISH TREND"
+
+            best_strat = (
+                "Avoid / Short Breakdown" if rsi14 > 34.0 else "Deep Oversold Bounce Watch"
+            )
+            score += min(adx_val, 40.0) * 0.55
+            if minus_di > plus_di:
+                score += 8.0
+            score += min(abs(min(pct_52w, 0.0)), 45.0) * 0.35
+            score += min(max(rel_vol - 1.0, 0.0), 1.5) * 6.0
+            if sym in held_set:
+                score += 8.0  # Prioritize flagging held stocks in downtrend
+
+            # Invalidation / resistance level above current price
+            invalidation = min(st_line, ema50) if min(st_line, ema50) > close else close + 2.0 * atr_val
+            trigger_px = dc10_lo
+            risk_pct = max((invalidation - close) / close * 100.0, 0.5)
+            shares = 0  # Do not size long entries in confirmed downtrends
+            rationale = (
+                f"Below 50 EMA & bearish Supertrend; ADX {adx_val:.0f}, "
+                f"RSI {rsi14:.0f}, {pct_52w:.1f}% off 52W hi; reclaim >${invalidation:.2f}."
+            )
+
+        buckets[category].append(
+            StockCandidate(
+                symbol=sym,
+                category=category,
+                held=sym in held_set,
+                last_date=last_dt,
+                close=round(close, 2),
+                score=round(_clamp(score), 1),
+                best_strategy=best_strat,
+                signal_status=sig_status,
+                rsi_14=round(rsi14, 1),
+                rsi_2=round(rsi2, 1),
+                adx_14=round(adx_val, 1),
+                vs_ema20_pct=round(vs_ema20, 1),
+                vs_52w_high_pct=round(pct_52w, 1),
+                rel_vol=round(rel_vol, 2),
+                atr_14=round(atr_val, 2),
+                trigger_level=round(trigger_px, 2),
+                stop_or_invalidation=round(stop_px if category != "Downtrend" else invalidation, 2),
+                risk_pct=round(risk_pct, 1),
+                suggested_shares=max(0, shares),
+                rationale=rationale,
+            )
+        )
+
+    for cat in buckets:
+        buckets[cat].sort(key=lambda c: c.score, reverse=True)
+    return buckets
+
+
+def select_top_picks(
+    buckets: Dict[str, List[StockCandidate]],
+    top_n: int = 8,
+) -> Dict[str, List[StockCandidate]]:
+    """Slice top N stocks (clamped to 5-10 when requested) for each category."""
+    return {cat: items[:top_n] for cat, items in buckets.items()}
+
+
+def write_markdown_brief(
+    picks: Dict[str, List[StockCandidate]],
+    total_scanned: int,
+    output_path: Path,
+) -> Path:
+    """Write a structured Markdown daily briefing report."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    lines = [
+        "# US Equities Swing Trading Agent — Daily Top Picks Brief",
+        f"*Generated: {ts} | Universe Scanned: {total_scanned} US Equities*",
+        "",
+    ]
+
+    meta = {
+        "Uptrend": ("1. Uptrend — Top Breakout & Pullback Leaders", "Stop-Loss"),
+        "Mixed": ("2. Mixed / Consolidation — Top Mean Reversion & Coiling Setups", "Stop-Loss"),
+        "Downtrend": ("3. Downtrend — Risk Alerts, Avoid Longs & Breakdowns", "Reclaim / Inval."),
+    }
+
+    for cat in ("Uptrend", "Mixed", "Downtrend"):
+        heading, stop_col = meta[cat]
+        items = picks.get(cat, [])
+        lines.append(f"## {heading} (Top {len(items)})")
+        if not items:
+            lines.append("_No stocks currently in this category._\n")
+            continue
+        lines.append(
+            f"| Rank | Symbol | Score | Close | Best Strategy | Signal | RSI(14) | ADX | "
+            f"vs 52W Hi | Trigger | {stop_col} | Risk % | Notes |"
+        )
+        lines.append("| ---: | :--- | ---: | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |")
+        for idx, c in enumerate(items, 1):
+            sym_lbl = f"**{c.symbol}** `[HELD]`" if c.held else f"**{c.symbol}**"
+            lines.append(
+                f"| {idx} | {sym_lbl} | {c.score:.1f} | ${c.close:.2f} | {c.best_strategy} | "
+                f"{c.signal_status} | {c.rsi_14:.1f} | {c.adx_14:.1f} | {c.vs_52w_high_pct:+.1f}% | "
+                f"${c.trigger_level:.2f} | ${c.stop_or_invalidation:.2f} | {c.risk_pct:.1f}% | {c.rationale} |"
+            )
+        lines.append("")
+
+    output_path.write_text("\n".join(lines), encoding="utf-8")
+    return output_path
+
+
+def plot_top_picks_chart(
+    picks: Dict[str, List[StockCandidate]],
+    output_path: Path,
+) -> Path:
+    """Plot a 3-panel visual scorecard of Top Picks across Uptrend, Mixed, and Downtrend."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fig, axes = plt.subplots(1, 3, figsize=(16.5, 6.2), dpi=140)
+    styles = [
+        ("Uptrend", "#10B981", "Uptrend — Top Long Setups"),
+        ("Mixed", "#F59E0B", "Mixed — Mean Rev / Coiling"),
+        ("Downtrend", "#EF4444", "Downtrend — Risk / Breakdowns"),
+    ]
+
+    for ax, (cat, color, title) in zip(axes, styles):
+        items = picks.get(cat, [])[::-1]
+        if not items:
+            ax.set_title(title, fontsize=11, fontweight="bold")
+            ax.text(0.5, 0.5, "No candidates", ha="center", va="center")
+            continue
+
+        labels = [f"{c.symbol}{'*' if c.held else ''}" for c in items]
+        scores = [c.score for c in items]
+        bars = ax.barh(labels, scores, color=color, alpha=0.86)
+        ax.set_xlim(0, 118)
+        ax.set_title(title, fontsize=11.5, fontweight="bold", pad=8)
+        ax.set_xlabel("Agent Score (0-100)")
+        ax.grid(True, axis="x", linestyle="--", alpha=0.3)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+        for bar, c in zip(bars, items):
+            ax.text(
+                c.score + 1.5,
+                bar.get_y() + bar.get_height() / 2,
+                f"{c.score:.0f} | {c.signal_status[:14]}",
+                va="center",
+                fontsize=7.8,
+            )
+
+    fig.suptitle(
+        "Swing Trading Agent — Top Picks by Market Regime (* = Held in INDmoney)",
+        fontsize=13,
+        fontweight="bold",
+        y=0.99,
+    )
+    fig.tight_layout()
+    fig.savefig(output_path, bbox_inches="tight")
+    plt.close(fig)
+    return output_path
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Swing Trading Screening Agent — Top 5-10 stocks for Uptrend, Mixed, and Downtrend."
+    )
+    parser.add_argument(
+        "--top-n",
+        type=int,
+        default=8,
+        help="Number of top stocks per category (recommended 5-10, default: 8)",
+    )
+    parser.add_argument(
+        "--tickers",
+        nargs="+",
+        default=None,
+        help="Optional custom ticker list (defaults to 75+ liquid US equities + INDmoney holdings)",
+    )
+    parser.add_argument(
+        "--holdings-csv",
+        type=Path,
+        default=Path("reports/indmoney_us_holdings.csv"),
+        help="INDmoney holdings CSV to merge into universe and tag with [HELD]",
+    )
+    parser.add_argument(
+        "--capital",
+        type=float,
+        default=18_500.0,
+        help="Account capital ($) for suggested share sizing (default: 18500)",
+    )
+    parser.add_argument(
+        "--risk-pct",
+        type=float,
+        default=1.5,
+        help="Risk per trade (%%) for suggested share sizing (default: 1.5)",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path("reports"),
+        help="Directory to write agent_daily_brief.md, JSON/CSV, and chart",
+    )
+    args = parser.parse_args(argv)
+
+    held_symbols: Set[str] = set()
+    if args.holdings_csv and args.holdings_csv.exists():
+        h_df = pd.read_csv(args.holdings_csv)
+        if "symbol" in h_df.columns:
+            held_symbols = {str(s).upper().strip() for s in h_df["symbol"].dropna()}
+
+    universe = list(args.tickers) if args.tickers else list(DEFAULT_AGENT_UNIVERSE)
+    universe = sorted(set([t.upper().strip() for t in universe] + list(held_symbols)))
+
+    print(f"Swing Agent scanning {len(universe)} US equities ({len(held_symbols)} held in INDmoney)...")
+    history = fetch_live_history(universe, lookback_days=420)
+    print(f"Loaded live OHLCV for {len(history)}/{len(universe)} stocks.\n")
+
+    buckets = evaluate_universe(
+        history,
+        held_symbols=held_symbols,
+        account_capital=args.capital,
+        risk_per_trade_pct=args.risk_pct / 100.0,
+    )
+    picks = select_top_picks(buckets, top_n=args.top_n)
+
+    for cat in ("Uptrend", "Mixed", "Downtrend"):
+        items = picks[cat]
+        print(f"=== {cat.upper()} — Top {len(items)} (of {len(buckets[cat])} in category) ===")
+        if not items:
+            print("  (none)\n")
+            continue
+        df_cat = pd.DataFrame([asdict(c) for c in items])
+        df_cat["Symbol"] = df_cat.apply(
+            lambda r: f"{r['symbol']}*" if r["held"] else r["symbol"], axis=1
+        )
+        cols = [
+            "Symbol",
+            "score",
+            "close",
+            "best_strategy",
+            "signal_status",
+            "rsi_14",
+            "adx_14",
+            "vs_52w_high_pct",
+            "trigger_level",
+            "stop_or_invalidation",
+            "risk_pct",
+        ]
+        print(df_cat[cols].to_string(index=False))
+        print()
+
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    brief_path = write_markdown_brief(picks, len(history), args.output_dir / "agent_daily_brief.md")
+    chart_path = plot_top_picks_chart(picks, args.output_dir / "agent_top_picks.png")
+
+    all_rows = [asdict(c) for cat in ("Uptrend", "Mixed", "Downtrend") for c in picks[cat]]
+    pd.DataFrame(all_rows).to_csv(args.output_dir / "agent_picks.csv", index=False)
+    (args.output_dir / "agent_picks.json").write_text(
+        json.dumps(
+            {cat: [asdict(c) for c in items] for cat, items in picks.items()},
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    print(f"Saved agent outputs to: {args.output_dir.resolve()}")
+    print(f"  - Markdown brief: {brief_path.name}")
+    print(f"  - Scorecard chart:{chart_path.name}")
+    print("  - Structured data: agent_picks.csv, agent_picks.json")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
