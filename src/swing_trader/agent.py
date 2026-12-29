@@ -11,8 +11,9 @@ from __future__ import annotations
 
 import argparse
 import json
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
@@ -22,6 +23,12 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+from swing_trader.indicators import (
+    relative_strength_vs_benchmark,
+    sma,
+    vcp_contraction_ratio,
+    weekly_trend_state,
+)
 from swing_trader.learner import (
     DEFAULT_STATE_DIR,
     LearnedWeights,
@@ -87,10 +94,71 @@ class StockCandidate:
     risk_pct: float
     suggested_shares: int
     rationale: str
+    rs_vs_spy_pct: float = 0.0
+    vcp_ratio: float = 1.0
+    weekly_trend: str = "NEUTRAL"
+    sma200_rising: bool = False
+    days_to_earnings: Optional[int] = None
 
 
 def _clamp(val: float, lo: float = 0.0, hi: float = 100.0) -> float:
     return float(max(lo, min(hi, val)))
+
+
+def _single_earnings_days(symbol: str) -> Optional[int]:
+    """Return calendar days until next earnings date for one symbol, or None."""
+    try:
+        import yfinance as yf
+
+        cal = yf.Ticker(symbol).calendar
+        if not cal:
+            return None
+        edates = cal.get("Earnings Date") if isinstance(cal, dict) else None
+        if not edates:
+            return None
+        if not isinstance(edates, (list, tuple)):
+            edates = [edates]
+        today = date.today()
+        future_days: List[int] = []
+        for d in edates:
+            dt = d.date() if isinstance(d, datetime) else d
+            if isinstance(dt, date):
+                diff = (dt - today).days
+                if diff >= 0:
+                    future_days.append(diff)
+        return min(future_days) if future_days else None
+    except Exception:
+        return None
+
+
+def fetch_upcoming_earnings_days(symbols: List[str], max_workers: int = 8) -> Dict[str, Optional[int]]:
+    """Concurrently check upcoming earnings dates for shortlisted symbols."""
+    unique = sorted(set(s.upper().strip() for s in symbols))
+    if not unique:
+        return {}
+    out: Dict[str, Optional[int]] = {}
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        for sym, days in zip(unique, pool.map(_single_earnings_days, unique)):
+            out[sym] = days
+    return out
+
+
+def apply_earnings_guard(
+    buckets: Dict[str, List[StockCandidate]],
+    earnings_map: Dict[str, Optional[int]],
+    blackout_days: int = 7,
+) -> Dict[str, List[StockCandidate]]:
+    """Flag & penalize Uptrend/Mixed long setups with earnings within blackout_days."""
+    for cat, items in buckets.items():
+        for c in items:
+            days = earnings_map.get(c.symbol)
+            c.days_to_earnings = days
+            if days is not None and 0 <= days <= blackout_days and cat in ("Uptrend", "Mixed"):
+                c.score = round(_clamp(c.score - 15.0), 1)
+                c.signal_status = f"EARNINGS {days}d! ({c.signal_status})"
+                c.rationale = f"[EARNINGS IN {days}d - GAP RISK] " + c.rationale
+        items.sort(key=lambda x: x.score, reverse=True)
+    return buckets
 
 
 def evaluate_universe(
@@ -110,6 +178,7 @@ def evaluate_universe(
     tp_strat = TrendPullbackStrategy()
     bo_strat = BreakoutMomentumStrategy()
     mr_strat = MeanReversionStrategy()
+    spy_close = history["SPY"]["Close"] if "SPY" in history else None
 
     buckets: Dict[str, List[StockCandidate]] = {
         "Uptrend": [],
@@ -131,6 +200,16 @@ def evaluate_universe(
         ema20 = float(tp["ema_fast"].iloc[-1]) if pd.notna(tp["ema_fast"].iloc[-1]) else close
         ema50 = float(tp["ema_med"].iloc[-1]) if pd.notna(tp["ema_med"].iloc[-1]) else close
         ema200 = float(tp["ema_slow"].iloc[-1]) if pd.notna(tp["ema_slow"].iloc[-1]) else np.nan
+        sma200_s = sma(df["Close"], 200)
+        sma200_rising = bool(
+            len(sma200_s.dropna()) >= 21
+            and float(sma200_s.iloc[-1]) > float(sma200_s.iloc[-21])
+        )
+        vcp_s = vcp_contraction_ratio(df, short_atr=10, long_atr=50)
+        vcp_val = float(vcp_s.iloc[-1]) if pd.notna(vcp_s.iloc[-1]) else 1.0
+        wk_trend = weekly_trend_state(df)
+        rs_vs_spy = relative_strength_vs_benchmark(df["Close"], spy_close)
+
         st_dir = int(tp["st_direction"].iloc[-1])
         st_line = float(tp["supertrend"].iloc[-1]) if pd.notna(tp["supertrend"].iloc[-1]) else close * 0.92
         adx_val = float(tp["adx"].iloc[-1]) if pd.notna(tp["adx"].iloc[-1]) else 15.0
@@ -168,21 +247,21 @@ def evaluate_universe(
 
         # Category-specific scoring & trade blueprint
         if category == "Uptrend":
-            score = 40.0
+            score = 35.0
             if bo_now:
-                score += 26.0
+                score += 24.0
                 best_strat = "Breakout Momentum"
                 sig_status = "LIVE BREAKOUT"
             elif tp_now:
-                score += 25.0
+                score += 23.0
                 best_strat = "Trend Pullback"
                 sig_status = "LIVE PULLBACK"
             elif bo_rec:
-                score += 18.0
+                score += 16.0
                 best_strat = "Breakout Momentum"
                 sig_status = "Recent Breakout (3d)"
             elif tp_rec:
-                score += 17.0
+                score += 15.0
                 best_strat = "Trend Pullback"
                 sig_status = "Recent Pullback (3d)"
             else:
@@ -191,16 +270,32 @@ def evaluate_universe(
                 )
                 sig_status = "Strong Trend / Ready"
 
-            # Apply learned feature weights
+            # Learned feature weights + classic book filters (RS, Stage 2, VCP, Weekly MTF)
             score += min(adx_val, 35.0) * float(fw.get("adx_scale", 0.45))
             if plus_di > minus_di:
-                score += 6.0
+                score += 5.0
             score += max(0.0, 15.0 + pct_52w) * float(fw.get("proximity_52w_scale", 0.60))
             score += min(max(rel_vol - 1.0, 0.0), 1.5) * float(fw.get("rel_vol_scale", 6.0))
             if 48.0 <= rsi14 <= 68.0:
-                score += 8.0
+                score += 6.0
             elif rsi14 > 76.0:
                 score -= float(fw.get("overbought_penalty", 10.0))
+
+            # Book upgrade 1: Relative Strength vs SPY & Stage 2 rising 200 SMA
+            if rs_vs_spy > 0:
+                score += min(rs_vs_spy * 0.25, 8.0)
+            elif rs_vs_spy < -8.0:
+                score -= 4.0
+            if sma200_rising:
+                score += 4.0
+            # Book upgrade 2: VCP volatility contraction tightness
+            if vcp_val < 0.85:
+                score += min((0.85 - vcp_val) * 28.0, 7.0)
+            # Book upgrade 3: Weekly multi-timeframe confirmation
+            if wk_trend == "BULL":
+                score += 5.0
+            elif wk_trend == "BEAR":
+                score -= 6.0
 
             stop_px = max(close - 2.0 * atr_val, min(st_line, close * 0.97))
             if stop_px >= close:
@@ -209,27 +304,27 @@ def evaluate_universe(
             risk_pct = max((close - stop_px) / close * 100.0, 0.5)
             shares = int((account_capital * risk_per_trade_pct) // max(close - stop_px, 0.01))
             rationale = (
-                f"Above 50/200 EMA & Supertrend; ADX {adx_val:.0f}, "
-                f"{pct_52w:+.1f}% vs 52W hi, RSI {rsi14:.0f}."
+                f"Wk:{wk_trend}, RS {rs_vs_spy:+.1f}% vs SPY, VCP {vcp_val:.2f}, "
+                f"{'Stage2 ' if sma200_rising else ''}ADX {adx_val:.0f}, {pct_52w:+.1f}% vs 52W."
             )
 
         elif category == "Mixed":
-            score = 35.0
+            score = 32.0
             above_200 = pd.notna(ema200) and close > ema200
             if mr_now:
-                score += 30.0
+                score += 28.0
                 best_strat = "Mean Reversion"
                 sig_status = "LIVE MEAN REV"
             elif tp_now:
-                score += 24.0
+                score += 22.0
                 best_strat = "Trend Pullback"
                 sig_status = "LIVE PULLBACK"
             elif mr_rec:
-                score += 20.0
+                score += 18.0
                 best_strat = "Mean Reversion"
                 sig_status = "Recent MeanRev (3d)"
             elif tp_rec:
-                score += 16.0
+                score += 15.0
                 best_strat = "Trend Pullback"
                 sig_status = "Recent Pullback (3d)"
             else:
@@ -243,25 +338,29 @@ def evaluate_universe(
             if close <= bb_low * 1.02:
                 score += 10.0
             if abs(vs_ema20) <= 3.5:
-                score += 6.0
+                score += 5.0
+            if vcp_val < 0.85:
+                score += min((0.85 - vcp_val) * 24.0, 6.0)
+            if wk_trend == "BULL":
+                score += 4.0
 
             stop_px = close - 2.5 * atr_val
             trigger_px = bb_low if best_strat == "Mean Reversion" and close > bb_low else dc20_hi
             risk_pct = max((close - stop_px) / close * 100.0, 0.5)
             shares = int((account_capital * risk_per_trade_pct) // max(close - stop_px, 0.01))
             rationale = (
-                f"{'Above' if above_200 else 'Below'} 200 EMA; RSI(2) {rsi2:.0f}, "
-                f"RSI(14) {rsi14:.0f}; target 20 SMA (${bb_mid:.2f}) / DC20 (${dc20_hi:.2f})."
+                f"Wk:{wk_trend}, VCP {vcp_val:.2f}, RS {rs_vs_spy:+.1f}%; "
+                f"RSI(2) {rsi2:.0f}, target 20 SMA (${bb_mid:.2f}) / DC20 (${dc20_hi:.2f})."
             )
 
         else:  # Downtrend
-            score = 35.0
+            score = 32.0
             below_dc10 = close < dc10_lo
             if below_dc10:
-                score += 18.0
+                score += 17.0
                 sig_status = "BREAKDOWN (<DC10)"
             elif rsi14 <= 32.0:
-                score += 16.0
+                score += 15.0
                 sig_status = "DEEP OVERSOLD"
             else:
                 sig_status = "BEARISH TREND"
@@ -269,11 +368,15 @@ def evaluate_universe(
             best_strat = (
                 "Avoid / Short Breakdown" if rsi14 > 34.0 else "Deep Oversold Bounce Watch"
             )
-            score += min(adx_val, 40.0) * 0.55
+            score += min(adx_val, 40.0) * 0.50
             if minus_di > plus_di:
-                score += 8.0
-            score += min(abs(min(pct_52w, 0.0)), 45.0) * 0.35
+                score += 7.0
+            score += min(abs(min(pct_52w, 0.0)), 45.0) * 0.30
             score += min(max(rel_vol - 1.0, 0.0), 1.5) * float(fw.get("rel_vol_scale", 6.0))
+            if wk_trend == "BEAR":
+                score += 5.0
+            if rs_vs_spy < -10.0:
+                score += min(abs(rs_vs_spy) * 0.15, 5.0)
             if sym in held_set:
                 score += 8.0
 
@@ -282,8 +385,8 @@ def evaluate_universe(
             risk_pct = max((invalidation - close) / close * 100.0, 0.5)
             shares = 0
             rationale = (
-                f"Below 50 EMA & bearish Supertrend; ADX {adx_val:.0f}, "
-                f"RSI {rsi14:.0f}, {pct_52w:.1f}% off 52W hi; reclaim >${invalidation:.2f}."
+                f"Wk:{wk_trend}, RS {rs_vs_spy:+.1f}%; ADX {adx_val:.0f}, "
+                f"RSI {rsi14:.0f}, {pct_52w:.1f}% off 52W; reclaim >${invalidation:.2f}."
             )
 
         # Apply learned strategy multiplier and per-ticker cooldown adjustment
@@ -313,6 +416,10 @@ def evaluate_universe(
                 risk_pct=round(risk_pct, 1),
                 suggested_shares=max(0, shares),
                 rationale=rationale,
+                rs_vs_spy_pct=round(rs_vs_spy, 1),
+                vcp_ratio=round(vcp_val, 2),
+                weekly_trend=wk_trend,
+                sma200_rising=sma200_rising,
             )
         )
 
@@ -489,6 +596,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         action="store_true",
         help="Skip pre-market geopolitical news and cross-asset macro check",
     )
+    parser.add_argument(
+        "--no-earnings-guard",
+        action="store_true",
+        help="Skip checking upcoming earnings dates on shortlisted picks",
+    )
     args = parser.parse_args(argv)
 
     held_symbols: Set[str] = set()
@@ -498,7 +610,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             held_symbols = {str(s).upper().strip() for s in h_df["symbol"].dropna()}
 
     universe = list(args.tickers) if args.tickers else list(DEFAULT_AGENT_UNIVERSE)
-    universe = sorted(set([t.upper().strip() for t in universe] + list(held_symbols)))
+    universe = sorted(set([t.upper().strip() for t in universe] + list(held_symbols) + ["SPY"]))
 
     macro_brief: Optional[MacroBrief] = None
     effective_risk_pct = args.risk_pct / 100.0
@@ -527,6 +639,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         risk_per_trade_pct=effective_risk_pct,
         weights=weights,
     )
+
+    if not args.no_earnings_guard:
+        shortlist = [
+            c.symbol
+            for cat in ("Uptrend", "Mixed")
+            for c in buckets[cat][: max(args.top_n + 6, 14)]
+        ]
+        if shortlist:
+            print(f"Checking upcoming earnings dates for {len(set(shortlist))} shortlisted picks...")
+            earnings_map = fetch_upcoming_earnings_days(shortlist)
+            buckets = apply_earnings_guard(buckets, earnings_map, blackout_days=7)
+
     picks = select_top_picks(buckets, top_n=args.top_n)
 
     for cat in ("Uptrend", "Mixed", "Downtrend"):

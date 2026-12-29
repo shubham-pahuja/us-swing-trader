@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 import numpy as np
 import pandas as pd
 
@@ -190,3 +192,57 @@ def pct_from_rolling_high(series: pd.Series, period: int = 252) -> pd.Series:
     """Percentage distance below the trailing N-bar high (0.0 at new highs, -0.10 at 10% below)."""
     rolling_hi = series.rolling(window=period, min_periods=min(period, 60)).max()
     return (series / rolling_hi.replace(0.0, np.nan)) - 1.0
+
+
+def vcp_contraction_ratio(df: pd.DataFrame, short_atr: int = 10, long_atr: int = 50) -> pd.Series:
+    """Volatility Contraction Pattern (VCP) ratio: ATR(short) / ATR(long).
+
+    Values < 0.80 indicate tight volatility dry-up (classic Minervini VCP coil).
+    """
+    short_a = atr(df, short_atr)
+    long_a = atr(df, long_atr)
+    return short_a / long_a.replace(0.0, np.nan)
+
+
+def weekly_trend_state(df: pd.DataFrame) -> str:
+    """Multi-timeframe Weekly trend check (Weekly Close vs 10W and 30W EMA).
+
+    Returns 'BULL', 'BEAR', or 'NEUTRAL'.
+    """
+    if len(df) < 50:
+        return "NEUTRAL"
+    weekly_close = df["Close"].resample("W-FRI").last().dropna()
+    if len(weekly_close) < 12:
+        return "NEUTRAL"
+    w_ema10 = weekly_close.ewm(span=10, adjust=False).mean().iloc[-1]
+    w_ema30 = weekly_close.ewm(span=min(30, len(weekly_close)), adjust=False).mean().iloc[-1]
+    last_w = float(weekly_close.iloc[-1])
+    if last_w > w_ema10 and last_w > w_ema30 and w_ema10 >= w_ema30 * 0.99:
+        return "BULL"
+    if last_w < w_ema10 and last_w < w_ema30:
+        return "BEAR"
+    return "NEUTRAL"
+
+
+def relative_strength_vs_benchmark(
+    stock_close: pd.Series,
+    bench_close: Optional[pd.Series],
+) -> float:
+    """Composite 3M (60%) + 6M (40%) excess return vs benchmark (e.g., SPY) in %."""
+    if bench_close is None or len(stock_close) < 65 or len(bench_close) < 65:
+        return 0.0
+    aligned = pd.concat([stock_close.rename("s"), bench_close.rename("b")], axis=1).dropna()
+    if len(aligned) < 65:
+        return 0.0
+
+    r3_s = (aligned["s"].iloc[-1] / aligned["s"].iloc[-63] - 1.0) * 100.0
+    r3_b = (aligned["b"].iloc[-1] / aligned["b"].iloc[-63] - 1.0) * 100.0
+    rs_3m = r3_s - r3_b
+
+    if len(aligned) >= 127:
+        r6_s = (aligned["s"].iloc[-1] / aligned["s"].iloc[-126] - 1.0) * 100.0
+        r6_b = (aligned["b"].iloc[-1] / aligned["b"].iloc[-126] - 1.0) * 100.0
+        rs_6m = r6_s - r6_b
+        return float(round(0.6 * rs_3m + 0.4 * rs_6m, 1))
+    return float(round(rs_3m, 1))
+
