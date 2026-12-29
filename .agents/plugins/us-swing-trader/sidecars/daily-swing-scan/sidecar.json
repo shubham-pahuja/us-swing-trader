@@ -1,0 +1,12 @@
+{
+  "display_name": "Daily US Swing Scan",
+  "description": "Scheduled sidecar that wakes up after US market close (Mon-Fri 21:30 UTC) and starts a new conversation with today's Top 8 Uptrend, Mixed, and Downtrend swing picks.",
+  "builtin": "schedule",
+  "args": [
+    "30 21 * * 1-5",
+    "agentapi",
+    "new-conversation",
+    "Use the swing-screening-agent skill to scan the US equities universe and share today's Top 8 swing trading picks across Uptrend, Mixed, and Downtrend regimes (flagging any held INDmoney positions)."
+  ],
+  "restart_policy": "always"
+}
