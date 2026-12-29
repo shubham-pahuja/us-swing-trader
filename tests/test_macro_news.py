@@ -54,6 +54,14 @@ def test_word_boundary_no_false_war_match_and_futures_impact():
     assert "Geopolitical Conflict" not in tags
     assert sent == "NEUTRAL"
 
+    # Real-world military strike & attack headlines must be caught as RISK-OFF
+    s1, sc1, t1 = score_headline("Wall Street ends lower as Cuba attack dampens risk appetite - Reuters")
+    assert s1 == "RISK-OFF" and sc1 >= 2.0 and "Geopolitical Conflict" in t1
+
+    s2, sc2, t2 = score_headline("Nasdaq Sent Lower By Cuba Strike, Chip Bill - WSJ")
+    assert s2 == "RISK-OFF" and sc2 >= 3.0
+    assert "Geopolitical Conflict" in t2 and "Chip / Export Curbs" in t2
+
     # Weak pre-market US futures (ES=F / NQ=F) should raise risk index & add tilt
     weak_fut = build_macro_brief(
         snapshot={"ES=F": {"last": 5800.0, "change_pct": -1.6}, "NQ=F": {"last": 20100.0, "change_pct": -2.1}},
