@@ -147,6 +147,40 @@ class INDmoneyClient:
         wallets = payload.get("data", {}).get("wallets", [])
         return pd.DataFrame(wallets)
 
+    def get_us_orders(
+        self,
+        status: str = "all",
+        symbol: Optional[str] = None,
+        page_limit: int = 10,
+    ) -> pd.DataFrame:
+        """Fetch US stock orders created today (New York time) with pagination."""
+        orders: List[Dict[str, Any]] = []
+        offset = 0
+
+        while True:
+            payload = self._get(
+                f"{GLOBAL_BASE_URL}/orders",
+                params={
+                    "status": status,
+                    "symbol": symbol,
+                    "limit": min(max(page_limit, 1), 10),
+                    "offset": offset,
+                },
+                use_bearer=True,
+            )
+            data = payload.get("data", {})
+            batch = data.get("orders", []) if isinstance(data, dict) else (data or [])
+            orders.extend(batch)
+
+            if not isinstance(data, dict) or not data.get("has_more", False):
+                break
+            next_offset = data.get("next_offset")
+            if next_offset is None or next_offset <= offset:
+                break
+            offset = int(next_offset)
+
+        return pd.DataFrame(orders)
+
     def get_indian_holdings(self) -> pd.DataFrame:
         """Fetch Indian equity Demat holdings."""
         payload = self._get(f"{INDIA_BASE_URL}/portfolio/holdings")
