@@ -108,3 +108,34 @@ def test_correlation_cluster_cap_and_holdings_json(tmp_path):
     assert load_held_symbols(holdings_json=jpath) == {"NVDA", "META"}
 
 
+def test_breadth_and_premarket_gap_guard():
+    from swing_trader.agent import apply_premarket_gap_guard
+    from swing_trader.breadth import (
+        compute_market_breadth_and_sectors,
+        format_breadth_markdown,
+    )
+
+    tickers = ["SPY", "XLK", "XLE", "XLF", "AAPL", "MSFT", "NVDA", "CVX"]
+    history = {
+        t: generate_synthetic_ohlcv(t, start="2024-01-01", end="2026-12-28")
+        for t in tickers
+    }
+    breadth = compute_market_breadth_and_sectors(history)
+    assert breadth.universe_size == 4
+    assert len(breadth.sector_ranks) == 3
+    md = format_breadth_markdown(breadth)
+    assert "Market Breadth & Sector Rotation" in md
+
+    buckets = evaluate_universe(history)
+    picks = select_top_picks(buckets, top_n=4)
+    longs = picks["Uptrend"] + picks["Mixed"]
+    assert len(longs) > 0
+    cand = longs[0]
+    assert cand.target_2r > cand.trigger_level
+
+    apply_premarket_gap_guard(picks, {cand.symbol: 6.5}, chase_threshold_pct=4.0)
+    assert cand.premarket_gap_pct == 6.5
+    assert "NO CHASE" in cand.signal_status
+
+
+

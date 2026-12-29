@@ -29,6 +29,12 @@ from swing_trader.indicators import (
     vcp_contraction_ratio,
     weekly_trend_state,
 )
+from swing_trader.breadth import (
+    SECTOR_ETFS,
+    MarketBreadth,
+    compute_market_breadth_and_sectors,
+    format_breadth_markdown,
+)
 from swing_trader.learner import (
     DEFAULT_STATE_DIR,
     LearnedWeights,
@@ -48,27 +54,37 @@ from swing_trader.strategies import (
     TrendPullbackStrategy,
 )
 
-# Diversified, liquid US equities universe across Tech, Semis, Financials,
-# Healthcare, Industrials, Energy, Consumer, and Sector ETFs.
+# Curated ~130 liquid high-ADR US equities across all 11 S&P sectors + Sector ETFs.
+# Avoids flaky 500+ ticker scraping while covering every major institutional theme.
 DEFAULT_AGENT_UNIVERSE: List[str] = [
-    # Mega-Cap Tech & Internet
+    # Mega-Cap Tech, Comm & Internet
     "AAPL", "MSFT", "GOOGL", "AMZN", "META", "NFLX", "TSLA", "RDDT", "UBER",
+    "SPOT", "ABNB", "SHOP", "BKNG", "TMUS", "DIS",
     # Semiconductors & AI Hardware
-    "NVDA", "AVGO", "AMD", "TSM", "MU", "QCOM", "ASML", "KLAC", "LRCX", "MRVL", "ARM",
+    "NVDA", "AVGO", "AMD", "TSM", "MU", "QCOM", "ASML", "KLAC", "LRCX", "MRVL",
+    "ARM", "AMAT", "TXN", "ADI", "NXPI", "MPWR", "ON",
     # AI Infra, Networking, Optics & Power
-    "ANET", "VRT", "COHR", "LITE", "STRL", "NBIS", "SMCI", "ETN", "GEV", "CEG", "VST",
+    "ANET", "VRT", "COHR", "LITE", "STRL", "NBIS", "SMCI", "ETN", "GEV", "CEG",
+    "VST", "PWR", "DELL", "HPE", "ORCL",
     # Software & Cybersecurity
     "PLTR", "CRWD", "PANW", "NOW", "CRM", "SNOW", "DDOG", "NET", "APP",
-    # Financials
-    "JPM", "GS", "MS", "V", "MA", "BLK", "COIN", "HOOD",
-    # Healthcare & Biotech
-    "LLY", "UNH", "ISRG", "NVO", "ABBV", "TMO",
-    # Industrials, Defense, Space & Energy
-    "GE", "RTX", "LMT", "CAT", "DE", "ASTS", "RKLB", "XOM", "CVX",
+    "FTNT", "ZS", "ADBE", "INTU", "SNPS", "CDNS", "WDAY", "MDB",
+    # Financials & Fintech
+    "JPM", "GS", "MS", "BAC", "WFC", "V", "MA", "AXP", "BLK", "SCHW",
+    "SPGI", "ICE", "KKR", "APO", "COIN", "HOOD", "SOFI", "IBKR",
+    # Healthcare, MedTech & Biotech
+    "LLY", "UNH", "ISRG", "NVO", "ABBV", "TMO", "DHR", "SYK", "BSX",
+    "VRTX", "REGN", "AMGN", "GILD", "MRK", "JNJ",
+    # Industrials, Defense, Aerospace & Space
+    "GE", "RTX", "LMT", "NOC", "GD", "HWM", "AXON", "CAT", "DE", "URI",
+    "HON", "UNP", "FDX", "ASTS", "RKLB",
+    # Energy & Materials
+    "XOM", "CVX", "COP", "EOG", "SLB", "MPC", "VLO", "FCX", "NEM", "LIN", "SHW",
     # Consumer & Retail
-    "COST", "WMT", "HD", "NKE", "MCD",
-    # Key ETFs
-    "SPY", "QQQ", "SMH", "IYW", "CIBR", "XLF", "XLE", "XLI",
+    "COST", "WMT", "HD", "LOW", "TJX", "MCD", "CMG", "NKE", "SBUX", "PG", "KO",
+    # Broad & All 11 Sector ETFs
+    "SPY", "QQQ", "IWM", "SMH", "IYW", "CIBR",
+    "XLK", "XLF", "XLE", "XLV", "XLI", "XLY", "XLP", "XLC", "XLB", "XLU",
 ]
 
 
@@ -99,6 +115,8 @@ class StockCandidate:
     weekly_trend: str = "NEUTRAL"
     sma200_rising: bool = False
     days_to_earnings: Optional[int] = None
+    target_2r: float = 0.0
+    premarket_gap_pct: Optional[float] = None
 
 
 def _clamp(val: float, lo: float = 0.0, hi: float = 100.0) -> float:
@@ -159,6 +177,59 @@ def apply_earnings_guard(
                 c.rationale = f"[EARNINGS IN {days}d - GAP RISK] " + c.rationale
         items.sort(key=lambda x: x.score, reverse=True)
     return buckets
+
+
+def _single_premarket_gap(symbol: str) -> Optional[float]:
+    """Return live pre-market percentage gap vs prior close, or None if unavailable."""
+    try:
+        import yfinance as yf
+
+        info = yf.Ticker(symbol).info or {}
+        pm_chg = info.get("preMarketChangePercent")
+        if pm_chg is not None and np.isfinite(float(pm_chg)):
+            val = float(pm_chg)
+            # yfinance sometimes returns fraction (0.042) or percent (4.2)
+            return round(val * 100.0 if abs(val) < 0.5 else val, 2)
+        pm_px = info.get("preMarketPrice")
+        prev_c = info.get("regularMarketPreviousClose") or info.get("previousClose")
+        if pm_px and prev_c and float(prev_c) > 0:
+            return round(((float(pm_px) / float(prev_c)) - 1.0) * 100.0, 2)
+        return None
+    except Exception:
+        return None
+
+
+def fetch_premarket_gaps(symbols: List[str], max_workers: int = 8) -> Dict[str, Optional[float]]:
+    """Concurrently fetch live pre-market % gaps for the final shortlisted picks."""
+    unique = sorted(set(s.upper().strip() for s in symbols))
+    if not unique:
+        return {}
+    out: Dict[str, Optional[float]] = {}
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        for sym, gap in zip(unique, pool.map(_single_premarket_gap, unique)):
+            out[sym] = gap
+    return out
+
+
+def apply_premarket_gap_guard(
+    picks: Dict[str, List[StockCandidate]],
+    gap_map: Dict[str, Optional[float]],
+    chase_threshold_pct: float = 4.0,
+) -> Dict[str, List[StockCandidate]]:
+    """Annotate Top-N picks with large pre-market gaps so you never chase blow-off opens."""
+    for cat in ("Uptrend", "Mixed"):
+        for c in picks.get(cat, []):
+            gap = gap_map.get(c.symbol)
+            c.premarket_gap_pct = gap
+            if gap is None:
+                continue
+            if gap >= chase_threshold_pct:
+                c.signal_status = f"GAP {gap:+.1f}% NO CHASE"
+                c.rationale = f"[PRE-MKT GAP {gap:+.1f}% - DO NOT CHASE] " + c.rationale
+            elif gap <= -chase_threshold_pct:
+                c.signal_status = f"GAP {gap:+.1f}% ALERT"
+                c.rationale = f"[PRE-MKT GAP {gap:+.1f}% - CHECK NEWS] " + c.rationale
+    return picks
 
 
 def evaluate_universe(
@@ -394,6 +465,14 @@ def evaluate_universe(
         ticker_adj = float(ta.get(sym, 0.0)) if category != "Downtrend" else 0.0
         final_score = _clamp(score * strat_mult + ticker_adj)
 
+        # Partial scale-out target T1 (+2R: sell 50%, move stop to breakeven)
+        stop_out = stop_px if category != "Downtrend" else invalidation
+        if category != "Downtrend":
+            unit_risk = max(trigger_px - stop_px, atr_val)
+            target_2r = trigger_px + 2.0 * unit_risk
+        else:
+            target_2r = 0.0
+
         buckets[category].append(
             StockCandidate(
                 symbol=sym,
@@ -412,7 +491,7 @@ def evaluate_universe(
                 rel_vol=round(rel_vol, 2),
                 atr_14=round(atr_val, 2),
                 trigger_level=round(trigger_px, 2),
-                stop_or_invalidation=round(stop_px if category != "Downtrend" else invalidation, 2),
+                stop_or_invalidation=round(stop_out, 2),
                 risk_pct=round(risk_pct, 1),
                 suggested_shares=max(0, shares),
                 rationale=rationale,
@@ -420,6 +499,7 @@ def evaluate_universe(
                 vcp_ratio=round(vcp_val, 2),
                 weekly_trend=wk_trend,
                 sma200_rising=sma200_rising,
+                target_2r=round(target_2r, 2),
             )
         )
 
@@ -524,6 +604,7 @@ def write_markdown_brief(
     weights: Optional[LearnedWeights] = None,
     macro_brief: Optional[MacroBrief] = None,
     held_candidates: Optional[List[StockCandidate]] = None,
+    breadth: Optional[MarketBreadth] = None,
 ) -> Path:
     """Write a structured Markdown daily briefing report."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -536,6 +617,9 @@ def write_markdown_brief(
 
     if macro_brief is not None:
         lines.append(format_macro_markdown(macro_brief))
+
+    if breadth is not None:
+        lines.append(format_breadth_markdown(breadth))
 
     meta = {
         "Uptrend": ("1. Uptrend — Top Breakout & Pullback Leaders", "Stop-Loss"),
@@ -550,19 +634,38 @@ def write_markdown_brief(
         if not items:
             lines.append("_No stocks currently in this category._\n")
             continue
-        lines.append(
-            f"| Rank | Symbol | Score | Close | Best Strategy | Signal | RSI(14) | ADX | "
-            f"vs 52W Hi | Trigger | {stop_col} | Risk % | Notes |"
-        )
-        lines.append("| ---: | :--- | ---: | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |")
-        for idx, c in enumerate(items, 1):
-            sym_lbl = f"**{c.symbol}** `[HELD]`" if c.held else f"**{c.symbol}**"
+        if cat != "Downtrend":
             lines.append(
-                f"| {idx} | {sym_lbl} | {c.score:.1f} | ${c.close:.2f} | {c.best_strategy} | "
-                f"{c.signal_status} | {c.rsi_14:.1f} | {c.adx_14:.1f} | {c.vs_52w_high_pct:+.1f}% | "
-                f"${c.trigger_level:.2f} | ${c.stop_or_invalidation:.2f} | {c.risk_pct:.1f}% | {c.rationale} |"
+                f"| Rank | Symbol | Score | Close | Best Strategy | Signal | Trigger | "
+                f"{stop_col} | T1 (+2R) | Qty | Risk % | Notes |"
             )
+            lines.append("| ---: | :--- | ---: | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |")
+            for idx, c in enumerate(items, 1):
+                sym_lbl = f"**{c.symbol}** `[HELD]`" if c.held else f"**{c.symbol}**"
+                t1_str = f"${c.target_2r:.2f}" if c.target_2r > 0 else "-"
+                lines.append(
+                    f"| {idx} | {sym_lbl} | {c.score:.1f} | ${c.close:.2f} | {c.best_strategy} | "
+                    f"{c.signal_status} | ${c.trigger_level:.2f} | ${c.stop_or_invalidation:.2f} | "
+                    f"{t1_str} | {c.suggested_shares} | {c.risk_pct:.1f}% | {c.rationale} |"
+                )
+        else:
+            lines.append(
+                f"| Rank | Symbol | Score | Close | Best Strategy | Signal | RSI(14) | ADX | "
+                f"vs 52W Hi | Breakdown | {stop_col} | Notes |"
+            )
+            lines.append("| ---: | :--- | ---: | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |")
+            for idx, c in enumerate(items, 1):
+                sym_lbl = f"**{c.symbol}** `[HELD]`" if c.held else f"**{c.symbol}**"
+                lines.append(
+                    f"| {idx} | {sym_lbl} | {c.score:.1f} | ${c.close:.2f} | {c.best_strategy} | "
+                    f"{c.signal_status} | {c.rsi_14:.1f} | {c.adx_14:.1f} | {c.vs_52w_high_pct:+.1f}% | "
+                    f"${c.trigger_level:.2f} | ${c.stop_or_invalidation:.2f} | {c.rationale} |"
+                )
         lines.append("")
+        if cat == "Uptrend":
+            lines.append(
+                "_Execution Rule: Enter above Trigger; sell 50% at **T1 (+2R)** and raise stop to breakeven; trail remaining 50% with Supertrend / 10-day Donchian._\n"
+            )
 
     if held_candidates:
         order = {"Downtrend": 0, "Mixed": 1, "Uptrend": 2}
@@ -717,7 +820,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     held_symbols = load_held_symbols(args.holdings_csv, args.holdings_json)
 
     universe = list(args.tickers) if args.tickers else list(DEFAULT_AGENT_UNIVERSE)
-    universe = sorted(set([t.upper().strip() for t in universe] + list(held_symbols) + ["SPY"]))
+    universe = sorted(
+        set([t.upper().strip() for t in universe] + list(held_symbols) + list(SECTOR_ETFS.keys()) + ["SPY"])
+    )
 
     macro_brief: Optional[MacroBrief] = None
     effective_risk_pct = args.risk_pct / 100.0
@@ -738,6 +843,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     history = fetch_live_history(universe, lookback_days=420)
     print(f"Loaded live OHLCV for {len(history)}/{len(universe)} stocks.\n")
+
+    breadth = compute_market_breadth_and_sectors(history)
+    print(
+        f"Market Breadth: {breadth.breadth_regime} "
+        f"({breadth.pct_above_50sma:.1f}% > 50 SMA, {breadth.pct_above_200sma:.1f}% > 200 SMA)"
+    )
 
     buckets = evaluate_universe(
         history,
@@ -765,6 +876,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         corr_threshold=0.80,
         max_per_cluster=2,
     )
+
+    if not args.no_macro:
+        top_long_syms = [c.symbol for cat in ("Uptrend", "Mixed") for c in picks[cat]]
+        if top_long_syms:
+            print(f"Checking live pre-market gaps for {len(set(top_long_syms))} Top-N long picks...")
+            gap_map = fetch_premarket_gaps(top_long_syms)
+            picks = apply_premarket_gap_guard(picks, gap_map, chase_threshold_pct=4.0)
+
     held_candidates = [
         c for items in buckets.values() for c in items if c.held
     ]
@@ -785,11 +904,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             "close",
             "best_strategy",
             "signal_status",
-            "rsi_14",
-            "adx_14",
-            "vs_52w_high_pct",
             "trigger_level",
             "stop_or_invalidation",
+            "target_2r",
+            "suggested_shares",
             "risk_pct",
         ]
         print(df_cat[cols].to_string(index=False))
@@ -807,12 +925,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         weights=weights,
         macro_brief=macro_brief,
         held_candidates=held_candidates,
+        breadth=breadth,
     )
     chart_path = plot_top_picks_chart(picks, args.output_dir / "agent_top_picks.png")
 
     all_rows = [asdict(c) for cat in ("Uptrend", "Mixed", "Downtrend") for c in picks[cat]]
     pd.DataFrame(all_rows).to_csv(args.output_dir / "agent_picks.csv", index=False)
-    payload: dict = {cat: [asdict(c) for c in items] for cat, items in picks.items()}
+    payload: dict = {
+        cat: [asdict(c) for c in items] for cat, items in picks.items()
+    }
+    payload["breadth"] = breadth.to_dict()
     if macro_brief is not None:
         payload["macro_brief"] = macro_brief.to_dict()
     (args.output_dir / "agent_picks.json").write_text(
