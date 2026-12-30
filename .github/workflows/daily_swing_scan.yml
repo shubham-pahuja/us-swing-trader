@@ -2,8 +2,8 @@ name: Daily US Swing Scan
 
 on:
   schedule:
-    # 14:00 UTC Mon-Fri = 07:30 PM IST (30 min before 8:00 PM IST EST US open)
-    - cron: "0 14 * * 1-5"
+    # 14:07 UTC Mon-Fri = 07:37 PM IST (off :00 to avoid GitHub cron drops, 23 min before 8:00 PM IST US open)
+    - cron: "07 14 * * 1-5"
   workflow_dispatch:
     inputs:
       top_n:

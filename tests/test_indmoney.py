@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from unittest.mock import patch
 
 import pytest
@@ -10,10 +11,22 @@ from swing_trader.indmoney import INDmoneyClient
 
 
 def test_missing_token_raises(monkeypatch):
-    monkeypatch.delenv("INDMONEY_TOKEN", raising=False)
-    monkeypatch.delenv("INDMONEY_ACCESS_TOKEN", raising=False)
+    for key in list(os.environ):
+        if key.startswith("INDMONEY_TOKEN") or key == "INDMONEY_ACCESS_TOKEN":
+            monkeypatch.delenv(key, raising=False)
     with pytest.raises(ValueError, match="INDMONEY_ACCESS_TOKEN"):
         INDmoneyClient()
+
+
+def test_dated_token_precedence(monkeypatch):
+    for key in list(os.environ):
+        if key.startswith("INDMONEY_TOKEN") or key == "INDMONEY_ACCESS_TOKEN":
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("INDMONEY_TOKEN", "old-base")
+    monkeypatch.setenv("INDMONEY_TOKEN_20261229", "yesterday")
+    monkeypatch.setenv("INDMONEY_TOKEN_20261230", "today")
+    client = INDmoneyClient()
+    assert client.access_token == "today"
 
 
 def test_get_us_holdings_pagination():

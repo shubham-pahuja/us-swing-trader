@@ -32,7 +32,7 @@ technical scan, and computes portfolio concentration & correlation risk.
    ./scripts/run_portfolio_scan.sh --refresh
    ```
 
-2. Inspect outputs in `/home/antigravity/swing_trader/reports/`:
+2. Inspect outputs in `reports/`:
    - `indmoney_us_holdings.csv` — active US holdings snapshot
    - `live_swing_scan.csv` & `live_swing_scan.png` — P&L, trend, trailing stops
    - `portfolio_correlation.csv` & `portfolio_risk_dashboard.png` — beta, vol, theme risk

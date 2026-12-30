@@ -42,14 +42,26 @@ class INDmoneyClient:
 
     def __post_init__(self) -> None:
         if not self.access_token:
-            self.access_token = (
-                os.environ.get("INDMONEY_TOKEN")
-                or os.environ.get("INDMONEY_ACCESS_TOKEN")
+            dated_keys = sorted(
+                (
+                    k
+                    for k, v in os.environ.items()
+                    if k.startswith("INDMONEY_TOKEN_") and v.strip()
+                ),
+                reverse=True,
             )
+            if dated_keys:
+                self.access_token = os.environ.get(dated_keys[0])
+            else:
+                self.access_token = (
+                    os.environ.get("INDMONEY_TOKEN")
+                    or os.environ.get("INDMONEY_ACCESS_TOKEN")
+                )
         if not self.access_token:
             raise ValueError(
-                "Missing INDmoney access token. Set INDMONEY_TOKEN or "
-                "INDMONEY_ACCESS_TOKEN env var, or pass access_token explicitly."
+                "Missing INDmoney access token. Set INDMONEY_TOKEN (or "
+                "INDMONEY_TOKEN_<YYYYMMDD> / INDMONEY_ACCESS_TOKEN) env var, "
+                "or pass access_token explicitly."
             )
 
     def _get(

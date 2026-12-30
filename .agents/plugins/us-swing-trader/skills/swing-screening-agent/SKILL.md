@@ -26,7 +26,7 @@ per category with triggers, ATR/Supertrend stops, and risk %.
    - `--tickers AAPL MSFT ...`: override the default 80-stock US universe.
    - `--holdings-csv <path>`: tag held INDmoney positions with `*` / `[HELD]`.
 
-2. Inspect generated outputs in `/home/antigravity/swing_trader/reports/`:
+2. Inspect generated outputs in `reports/`:
    - `agent_daily_brief.md` — full Markdown daily briefing
    - `agent_top_picks.png` — 3-panel visual scorecard
    - `agent_picks.csv` & `agent_picks.json` — structured picks
