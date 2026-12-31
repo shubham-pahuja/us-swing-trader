@@ -4,10 +4,10 @@
   "cash": 250.0006,
   "realized_pnl": 0.0,
   "spy_start_price": 738.58,
-  "spy_last_price": 730.44,
+  "spy_last_price": 722.4,
   "peak_equity": 1004.76,
-  "max_drawdown_pct": -0.64,
-  "last_updated": "2026-12-30 20:54 UTC",
+  "max_drawdown_pct": -0.79,
+  "last_updated": "2026-12-31 20:54 UTC",
   "positions": [
     {
       "symbol": "AMGN",
@@ -22,9 +22,9 @@
       "target_2r": 515.94,
       "partial_taken": false,
       "highest_close": 476.0,
-      "last_price": 473.27,
-      "last_eval_date": "2026-12-30",
-      "bars_held": 2
+      "last_price": 471.24,
+      "last_eval_date": "2026-12-31",
+      "bars_held": 3
     },
     {
       "symbol": "CVX",
@@ -35,13 +35,13 @@
       "shares": 1.171967,
       "initial_shares": 1.171967,
       "initial_stop": 204.93,
-      "current_stop": 204.93,
+      "current_stop": 205.5,
       "target_2r": 230.09,
       "partial_taken": false,
-      "highest_close": 214.0800018310547,
-      "last_price": 213.27,
-      "last_eval_date": "2026-12-30",
-      "bars_held": 2
+      "highest_close": 215.00999450683594,
+      "last_price": 215.01,
+      "last_eval_date": "2026-12-31",
+      "bars_held": 3
     },
     {
       "symbol": "REGN",
@@ -56,9 +56,9 @@
       "target_2r": 1135.8,
       "partial_taken": false,
       "highest_close": 1042.56005859375,
-      "last_price": 1037.87,
-      "last_eval_date": "2026-12-30",
-      "bars_held": 2
+      "last_price": 1027.29,
+      "last_eval_date": "2026-12-31",
+      "bars_held": 3
     }
   ]
 }
