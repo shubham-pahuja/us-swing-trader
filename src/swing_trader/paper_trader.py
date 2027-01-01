@@ -27,12 +27,14 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 import pandas as pd
 
+from swing_trader.fees import fee_plan_label, indmoney_us_fee
 from swing_trader.indicators import atr, donchian_channel, supertrend
 from swing_trader.scanner import fetch_live_history
 
 DEFAULT_STATE_DIR = Path("state")
 DEFAULT_PICKS_JSON = Path("reports/agent_picks.json")
 SLIPPAGE_BPS = 5.0
+DEFAULT_FEE_PLAN = "plan_b"
 
 
 @dataclass
@@ -52,6 +54,7 @@ class PaperPosition:
     last_price: float = 0.0
     last_eval_date: str = ""
     bars_held: int = 0
+    entry_fee: float = 0.0
 
 
 @dataclass
@@ -65,6 +68,8 @@ class PaperPortfolio:
     peak_equity: float = 1000.0
     max_drawdown_pct: float = 0.0
     last_updated: str = ""
+    fee_plan: str = DEFAULT_FEE_PLAN
+    total_fees_paid: float = 0.0
     positions: List[PaperPosition] = field(default_factory=list)
 
     def invested_value(self) -> float:
@@ -94,6 +99,8 @@ class PaperPortfolio:
             peak_equity=float(data.get("peak_equity", 1000.0)),
             max_drawdown_pct=float(data.get("max_drawdown_pct", 0.0)),
             last_updated=data.get("last_updated", ""),
+            fee_plan=str(data.get("fee_plan", DEFAULT_FEE_PLAN)),
+            total_fees_paid=float(data.get("total_fees_paid", 0.0)),
             positions=positions,
         )
 
@@ -207,10 +214,13 @@ def update_open_positions(
             if o_px <= pos.current_stop or l_px <= pos.current_stop:
                 raw_exit = o_px if o_px <= pos.current_stop else pos.current_stop
                 exit_px = raw_exit * (1.0 - slip)
-                proceeds = pos.shares * exit_px
-                pnl = (exit_px - pos.entry_price) * pos.shares
-                portfolio.cash += proceeds
-                portfolio.realized_pnl += pnl
+                gross_proceeds = pos.shares * exit_px
+                exit_fee = indmoney_us_fee(gross_proceeds, side="sell", plan=portfolio.fee_plan)
+                proceeds = gross_proceeds - exit_fee
+                pnl = (exit_px - pos.entry_price) * pos.shares - exit_fee - pos.entry_fee
+                portfolio.cash = round(portfolio.cash + proceeds, 4)
+                portfolio.realized_pnl = round(portfolio.realized_pnl + pnl, 4)
+                portfolio.total_fees_paid = round(portfolio.total_fees_paid + exit_fee, 4)
                 reason = "stop_loss_gap" if o_px <= pos.current_stop else (
                     "breakeven_stop" if pos.partial_taken and pos.current_stop >= pos.entry_price * 0.999 else "stop_loss"
                 )
@@ -224,6 +234,7 @@ def update_open_positions(
                         "shares": round(pos.shares, 4),
                         "entry_price": round(pos.entry_price, 2),
                         "exit_price": round(exit_px, 2),
+                        "fee": round(exit_fee + pos.entry_fee, 2),
                         "pnl": round(pnl, 2),
                         "return_pct": round((exit_px / pos.entry_price - 1.0) * 100.0, 2),
                     }
@@ -236,10 +247,15 @@ def update_open_positions(
                 raw_t1 = max(o_px, pos.target_2r) if o_px >= pos.target_2r else pos.target_2r
                 exit_px = raw_t1 * (1.0 - slip)
                 sell_shares = pos.shares * 0.5
-                proceeds = sell_shares * exit_px
-                pnl = (exit_px - pos.entry_price) * sell_shares
-                portfolio.cash += proceeds
-                portfolio.realized_pnl += pnl
+                gross_proceeds = sell_shares * exit_px
+                exit_fee = indmoney_us_fee(gross_proceeds, side="sell", plan=portfolio.fee_plan)
+                alloc_entry_fee = round(pos.entry_fee * 0.5, 4)
+                proceeds = gross_proceeds - exit_fee
+                pnl = (exit_px - pos.entry_price) * sell_shares - exit_fee - alloc_entry_fee
+                portfolio.cash = round(portfolio.cash + proceeds, 4)
+                portfolio.realized_pnl = round(portfolio.realized_pnl + pnl, 4)
+                portfolio.total_fees_paid = round(portfolio.total_fees_paid + exit_fee, 4)
+                pos.entry_fee = round(pos.entry_fee - alloc_entry_fee, 4)
                 pos.shares -= sell_shares
                 pos.partial_taken = True
                 pos.current_stop = max(pos.current_stop, pos.entry_price)  # Breakeven lock!
@@ -253,6 +269,7 @@ def update_open_positions(
                         "shares": round(sell_shares, 4),
                         "entry_price": round(pos.entry_price, 2),
                         "exit_price": round(exit_px, 2),
+                        "fee": round(exit_fee + alloc_entry_fee, 2),
                         "pnl": round(pnl, 2),
                         "return_pct": round((exit_px / pos.entry_price - 1.0) * 100.0, 2),
                     }
@@ -275,10 +292,13 @@ def update_open_positions(
             # 4. Mean Reversion 10-day time stop
             if pos.strategy == "Mean Reversion" and pos.bars_held >= 10:
                 exit_px = c_px * (1.0 - slip)
-                proceeds = pos.shares * exit_px
-                pnl = (exit_px - pos.entry_price) * pos.shares
-                portfolio.cash += proceeds
-                portfolio.realized_pnl += pnl
+                gross_proceeds = pos.shares * exit_px
+                exit_fee = indmoney_us_fee(gross_proceeds, side="sell", plan=portfolio.fee_plan)
+                proceeds = gross_proceeds - exit_fee
+                pnl = (exit_px - pos.entry_price) * pos.shares - exit_fee - pos.entry_fee
+                portfolio.cash = round(portfolio.cash + proceeds, 4)
+                portfolio.realized_pnl = round(portfolio.realized_pnl + pnl, 4)
+                portfolio.total_fees_paid = round(portfolio.total_fees_paid + exit_fee, 4)
                 closed_events.append(
                     {
                         "date": bar_dt.strftime("%Y-%m-%d"),
@@ -289,6 +309,7 @@ def update_open_positions(
                         "shares": round(pos.shares, 4),
                         "entry_price": round(pos.entry_price, 2),
                         "exit_price": round(exit_px, 2),
+                        "fee": round(exit_fee + pos.entry_fee, 2),
                         "pnl": round(pnl, 2),
                         "return_pct": round((exit_px / pos.entry_price - 1.0) * 100.0, 2),
                     }
@@ -304,10 +325,13 @@ def update_open_positions(
             # Exit immediately if stock collapsed into Downtrend regime
             if pos.symbol in dt_set and pos.bars_held >= 1:
                 exit_px = last_c * (1.0 - slip)
-                proceeds = pos.shares * exit_px
-                pnl = (exit_px - pos.entry_price) * pos.shares
-                portfolio.cash += proceeds
-                portfolio.realized_pnl += pnl
+                gross_proceeds = pos.shares * exit_px
+                exit_fee = indmoney_us_fee(gross_proceeds, side="sell", plan=portfolio.fee_plan)
+                proceeds = gross_proceeds - exit_fee
+                pnl = (exit_px - pos.entry_price) * pos.shares - exit_fee - pos.entry_fee
+                portfolio.cash = round(portfolio.cash + proceeds, 4)
+                portfolio.realized_pnl = round(portfolio.realized_pnl + pnl, 4)
+                portfolio.total_fees_paid = round(portfolio.total_fees_paid + exit_fee, 4)
                 closed_events.append(
                     {
                         "date": df.index[-1].strftime("%Y-%m-%d"),
@@ -318,6 +342,7 @@ def update_open_positions(
                         "shares": round(pos.shares, 4),
                         "entry_price": round(pos.entry_price, 2),
                         "exit_price": round(exit_px, 2),
+                        "fee": round(exit_fee + pos.entry_fee, 2),
                         "pnl": round(pnl, 2),
                         "return_pct": round((exit_px / pos.entry_price - 1.0) * 100.0, 2),
                     }
@@ -420,7 +445,16 @@ def deploy_new_positions(
 
         shares = round(notional / entry_px, 6)
         cost = shares * entry_px
-        portfolio.cash = round(portfolio.cash - cost, 4)
+        entry_fee = indmoney_us_fee(cost, side="buy", plan=portfolio.fee_plan)
+        if cost + entry_fee > portfolio.cash:
+            adj_notional = max(0.0, portfolio.cash - entry_fee)
+            if adj_notional < 25.0:
+                continue
+            shares = round(adj_notional / entry_px, 6)
+            cost = shares * entry_px
+            entry_fee = indmoney_us_fee(cost, side="buy", plan=portfolio.fee_plan)
+        portfolio.cash = round(portfolio.cash - cost - entry_fee, 4)
+        portfolio.total_fees_paid = round(portfolio.total_fees_paid + entry_fee, 4)
 
         sig_date = str(cand.get("last_date") or datetime.now(timezone.utc).strftime("%Y-%m-%d"))
         pos = PaperPosition(
@@ -439,6 +473,7 @@ def deploy_new_positions(
             last_price=round(close_px, 2),
             last_eval_date=sig_date,
             bars_held=0,
+            entry_fee=round(entry_fee, 4),
         )
         portfolio.positions.append(pos)
         open_syms.add(sym)
@@ -468,10 +503,10 @@ def format_paper_markdown(
 
     lines = [
         f"## Paper Trading Portfolio (Live ${portfolio.initial_capital:,.0f} Tracker — Started {portfolio.started_at})",
-        f"- **Total Equity:** **${eq:,.2f}** (`{ret_pct:+.2f}%`) vs. **SPY Benchmark:** `${spy_val:,.2f}` (`{spy_ret:+.2f}%`) | **Alpha:** `{alpha:+.2f}%`",
+        f"- **Total Equity (Net of Fees):** **${eq:,.2f}** (`{ret_pct:+.2f}%`) vs. **SPY Benchmark:** `${spy_val:,.2f}` (`{spy_ret:+.2f}%`) | **Alpha:** `{alpha:+.2f}%`",
         f"- **Cash:** `${portfolio.cash:,.2f}` | **Invested:** `${portfolio.invested_value():,.2f}` ({portfolio.invested_value() / eq * 100 if eq > 0 else 0:.1f}%) | "
         f"**Realized P&L:** `${portfolio.realized_pnl:+,.2f}` | **Unrealized P&L:** `${portfolio.unrealized_pnl():+,.2f}`",
-        f"- **Max Drawdown:** `{portfolio.max_drawdown_pct:.2f}%` | **Closed/Partial Exits:** {win_str}",
+        f"- **Max Drawdown:** `{portfolio.max_drawdown_pct:.2f}%` | **Closed/Partial Exits:** {win_str} | **Fees Paid ({fee_plan_label(portfolio.fee_plan)}):** `${portfolio.total_fees_paid:.2f}`",
         "",
     ]
 

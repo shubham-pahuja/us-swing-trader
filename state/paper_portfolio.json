@@ -1,13 +1,15 @@
 {
   "started_at": "2026-12-29",
   "initial_capital": 1000.0,
-  "cash": 250.0006,
+  "cash": 247.8406,
   "realized_pnl": 0.0,
   "spy_start_price": 738.58,
   "spy_last_price": 722.4,
-  "peak_equity": 1004.76,
+  "peak_equity": 1002.6,
   "max_drawdown_pct": -0.79,
   "last_updated": "2026-12-31 20:54 UTC",
+  "fee_plan": "plan_b",
+  "total_fees_paid": 2.16,
   "positions": [
     {
       "symbol": "AMGN",
@@ -24,7 +26,8 @@
       "highest_close": 476.0,
       "last_price": 471.24,
       "last_eval_date": "2026-12-31",
-      "bars_held": 3
+      "bars_held": 3,
+      "entry_fee": 0.72
     },
     {
       "symbol": "CVX",
@@ -41,7 +44,8 @@
       "highest_close": 215.00999450683594,
       "last_price": 215.01,
       "last_eval_date": "2026-12-31",
-      "bars_held": 3
+      "bars_held": 3,
+      "entry_fee": 0.72
     },
     {
       "symbol": "REGN",
@@ -58,7 +62,8 @@
       "highest_close": 1042.56005859375,
       "last_price": 1027.29,
       "last_eval_date": "2026-12-31",
-      "bars_held": 3
+      "bars_held": 3,
+      "entry_fee": 0.72
     }
   ]
 }

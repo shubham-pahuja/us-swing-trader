@@ -8,6 +8,7 @@ from typing import Dict, List, Optional
 import numpy as np
 import pandas as pd
 
+from swing_trader.fees import indmoney_us_fee
 from swing_trader.metrics import BacktestMetrics, Trade, compute_drawdown, compute_metrics
 from swing_trader.strategies.base import BaseStrategy
 
@@ -21,8 +22,9 @@ class BacktestConfig:
     max_position_pct: float = 0.25  # Cap single position at 25% of equity
     max_open_positions: int = 5  # Portfolio concurrency limit
     slippage_bps: float = 5.0  # 5 bps (0.05%) slippage per side
-    commission_per_share: float = 0.005  # $0.005/share (IBKR-like US equity rate)
-    min_commission: float = 1.0  # $1 minimum per order
+    fee_model: str = "indmoney_plan_b"  # "indmoney_plan_b", "indmoney_plan_a", "per_share", "none"
+    commission_per_share: float = 0.005  # Used when fee_model == "per_share"
+    min_commission: float = 1.0  # Used when fee_model == "per_share"
     risk_free_rate: float = 0.04
 
 
@@ -89,8 +91,15 @@ class BacktestEngine:
         slip = self.config.slippage_bps / 10_000.0
         return price * (1.0 + slip) if side == "buy" else price * (1.0 - slip)
 
-    def _commission(self, shares: int) -> float:
+    def _commission(self, shares: int, price: float = 0.0, side: str = "buy") -> float:
         if shares <= 0:
+            return 0.0
+        model = (self.config.fee_model or "indmoney_plan_b").strip().lower()
+        if model in ("indmoney_plan_b", "plan_b"):
+            return indmoney_us_fee(shares * price, side=side, plan="plan_b")
+        if model in ("indmoney_plan_a", "plan_a"):
+            return indmoney_us_fee(shares * price, side=side, plan="plan_a")
+        if model in ("none", "zero"):
             return 0.0
         return max(self.config.min_commission, shares * self.config.commission_per_share)
 
@@ -124,6 +133,7 @@ class BacktestEngine:
             max_position_pct=min(1.0, max(self.config.max_position_pct, 0.95)),
             max_open_positions=1,
             slippage_bps=self.config.slippage_bps,
+            fee_model=self.config.fee_model,
             commission_per_share=self.config.commission_per_share,
             min_commission=self.config.min_commission,
             risk_free_rate=self.config.risk_free_rate,
@@ -183,7 +193,7 @@ class BacktestEngine:
                 row = prepared[ticker].loc[dt]
                 pos = positions.pop(ticker)
                 fill_price = self._apply_slippage(float(row["Open"]), "sell")
-                comm = self._commission(pos.shares)
+                comm = self._commission(pos.shares, fill_price, "sell")
                 cash += pos.shares * fill_price - comm
                 trades.append(self._build_trade(pos, strategy.name, dt, fill_price, reason, comm))
 
@@ -222,13 +232,13 @@ class BacktestEngine:
                     if shares <= 0:
                         continue
 
-                    comm = self._commission(shares)
+                    comm = self._commission(shares, entry_px, "buy")
                     cost = shares * entry_px + comm
                     if cost > cash:
                         shares = int((cash - comm) // entry_px)
                         if shares <= 0:
                             continue
-                        comm = self._commission(shares)
+                        comm = self._commission(shares, entry_px, "buy")
                         cost = shares * entry_px + comm
 
                     cash -= cost
@@ -279,7 +289,7 @@ class BacktestEngine:
 
                 if exit_price is not None and exit_reason is not None:
                     positions.pop(ticker)
-                    comm = self._commission(pos.shares)
+                    comm = self._commission(pos.shares, exit_price, "sell")
                     cash += pos.shares * exit_price - comm
                     trades.append(
                         self._build_trade(pos, strategy.name, dt, exit_price, exit_reason, comm)
@@ -339,7 +349,7 @@ class BacktestEngine:
             pos = positions.pop(ticker)
             final_px = float(prepared[ticker].loc[prepared[ticker].index[-1], "Close"])
             fill_price = self._apply_slippage(final_px, "sell")
-            comm = self._commission(pos.shares)
+            comm = self._commission(pos.shares, fill_price, "sell")
             cash += pos.shares * fill_price - comm
             trades.append(
                 self._build_trade(pos, strategy.name, final_dt, fill_price, "end_of_test", comm)
