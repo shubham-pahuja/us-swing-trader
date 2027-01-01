@@ -4,10 +4,10 @@
   "cash": 247.8406,
   "realized_pnl": 0.0,
   "spy_start_price": 738.58,
-  "spy_last_price": 722.4,
+  "spy_last_price": 723.41,
   "peak_equity": 1002.6,
   "max_drawdown_pct": -0.79,
-  "last_updated": "2026-12-31 20:54 UTC",
+  "last_updated": "2027-01-01 21:18 UTC",
   "fee_plan": "plan_b",
   "total_fees_paid": 2.16,
   "positions": [
@@ -24,7 +24,7 @@
       "target_2r": 515.94,
       "partial_taken": false,
       "highest_close": 476.0,
-      "last_price": 471.24,
+      "last_price": 470.33,
       "last_eval_date": "2026-12-31",
       "bars_held": 3,
       "entry_fee": 0.72
@@ -42,7 +42,7 @@
       "target_2r": 230.09,
       "partial_taken": false,
       "highest_close": 215.00999450683594,
-      "last_price": 215.01,
+      "last_price": 215.87,
       "last_eval_date": "2026-12-31",
       "bars_held": 3,
       "entry_fee": 0.72
@@ -60,7 +60,7 @@
       "target_2r": 1135.8,
       "partial_taken": false,
       "highest_close": 1042.56005859375,
-      "last_price": 1027.29,
+      "last_price": 1026.73,
       "last_eval_date": "2026-12-31",
       "bars_held": 3,
       "entry_fee": 0.72
